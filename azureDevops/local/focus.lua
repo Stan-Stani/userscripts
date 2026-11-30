@@ -81,10 +81,19 @@ end
 
 local apply
 
+-- hs.json.decode writes an error to the console for anything that isn't JSON, even
+-- under pcall, and the poll runs every second, so while ado-companion is down or
+-- starting it filled the console. Only decode what looks like an answer.
+local function decode(response)
+  if type(response) ~= "string" or not response:match("^%s*{") then return nil end
+  local ok, f = pcall(hs.json.decode, response)
+  return ok and type(f) == "table" and f or nil
+end
+
 local function post(body)
   hs.http.asyncPost(URL, hs.json.encode(body), HEADERS, function(status, response)
-    local ok, f = pcall(hs.json.decode, response or "")
-    if (status == 200 or status == 409) and ok and type(f) == "table" then
+    local f = (status == 200 or status == 409) and decode(response)
+    if f then
       apply(f, true)
       if status == 409 and f.error then hs.alert.show("Focus: " .. f.error) end
     else
@@ -156,8 +165,8 @@ local function poll()
   polling = true
   hs.http.asyncGet(URL, nil, function(status, response)
     polling = false
-    local ok, f = pcall(hs.json.decode, response or "")
-    if status == 200 and ok and type(f) == "table" then
+    local f = status == 200 and decode(response)
+    if f then
       apply(f)
     else
       down = true
