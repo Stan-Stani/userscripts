@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Azure DevOps Toolbox
 // @namespace    https://www.seldoncortex.com/
-// @version      2026-11-18.1
+// @version      2026-12-02.1
 // @description  All-in-one Azure DevOps helpers: PR dashboard filters and new-comment previews, file-path copy buttons, branch-name copy buttons, PR and work item keyboard shortcuts, open-PR-in-VS-Code, a work item modal on PR pages, a work-on-in-Claude launcher button, the Claude sessions behind a PR, a send-to-Claude-Code button on PR comment threads, and an opt-in PR review clock.
 // @author       Stan Stanislaus
 // @match        https://dev.azure.com/*
@@ -1367,21 +1367,33 @@
   // ============================================================
   // Feature 4: PR Dashboard Filters
   // Hides PR rows carrying selected Azure DevOps status pills on My pull requests.
+  // Its Order options (off by default) sort each group by last update and/or
+  // move drafts below the other PRs. ADO renders the rows with React, so they
+  // are moved inside their table only when out of place, and put back in ADO's
+  // own order (each row's data-row-index) when the options are turned off.
   // ============================================================
   function createPrDashboardFilters() {
     const SETTINGS_KEY = "ado-pr-dashboard-filters"
     const CONTROL_ID = "ado-pr-filter-control"
     const RULES_ID = "ado-pr-filter-rules"
+    const ORDERED_ATTR = "data-ado-pr-ordered"
+    const DRAFT_PILL = ".repos-pr-list-draft-pill"
     let processScheduled = false
     const FILTERS = [
-      { key: "draft", label: "Drafts", selector: ".repos-pr-list-draft-pill" },
+      { key: "draft", label: "Drafts", selector: DRAFT_PILL },
       { key: "autoComplete", label: "Auto-complete", selector: ".repos-pr-list-auto-complete-pill" },
       { key: "conflicts", label: "Conflicts", selector: ".repos-pr-list-conflicts-pill" },
+    ]
+    const ORDERS = [
+      { key: "byUpdate", label: "Newest update first" },
+      { key: "draftsLast", label: "Drafts last" },
     ]
     const DEFAULT_SETTINGS = {
       draft: true,
       autoComplete: false,
       conflicts: false,
+      byUpdate: false,
+      draftsLast: false,
     }
 
     const STYLES = `
@@ -1411,6 +1423,17 @@
       }
       .ado-pr-filter-option:hover { background: rgba(0, 0, 0, 0.06); }
       .ado-pr-filter-option input { margin: 0; }
+      .ado-pr-filter-section {
+        margin-top: 8px;
+        padding-top: 8px;
+        border-top: 1px solid rgba(0, 0, 0, 0.1);
+      }
+      .ado-pr-filter-section-title {
+        padding: 0 12px 4px;
+        font-size: 12px;
+        font-weight: 600;
+        opacity: 0.7;
+      }
     `
 
     function getSettings() {
@@ -1429,7 +1452,7 @@
     }
 
     function updateButton(button, settings) {
-      const activeCount = FILTERS.filter(({ key }) => settings[key]).length
+      const activeCount = [...FILTERS, ...ORDERS].filter(({ key }) => settings[key]).length
       const text = activeCount ? `Filter PRs (${activeCount})` : "Filter PRs"
       const title = activeCount
         ? `${activeCount} pull request filter${activeCount === 1 ? "" : "s"} active`
@@ -1453,9 +1476,35 @@
         ? `${selectors.join(",\n")} { display: none !important; }`
         : ""
       if (rules.textContent !== css) rules.textContent = css
+      orderRows(settings)
 
       const button = document.querySelector(`#${CONTROL_ID} .ado-pr-filter-button`)
       if (button) updateButton(button, settings)
+    }
+
+    function updatedAt(row) {
+      return Date.parse(row.querySelector("time[datetime]")?.getAttribute("datetime")) || 0
+    }
+
+    // Reorders each group's rows per the Order options, or back to ADO's order
+    // once they're off. Moves nothing when the order is already right, so the
+    // mutations it causes settle on the next pass.
+    function orderRows(settings) {
+      const ordering = settings.byUpdate || settings.draftsLast
+      document.querySelectorAll(".repos-pr-list tbody").forEach((tbody) => {
+        if (!ordering && !tbody.hasAttribute(ORDERED_ATTR)) return
+        const rows = [...tbody.querySelectorAll(':scope > a[role="row"]')]
+        const draft = (row) => (row.querySelector(DRAFT_PILL) ? 1 : 0)
+        const wanted = rows.slice().sort((a, b) =>
+          (settings.draftsLast ? draft(a) - draft(b) : 0)
+          || (settings.byUpdate ? updatedAt(b) - updatedAt(a) : 0)
+          || Number(a.dataset.rowIndex) - Number(b.dataset.rowIndex))
+        if (wanted.some((row, i) => row !== rows[i])) {
+          const end = rows[rows.length - 1].nextSibling
+          wanted.forEach((row) => tbody.insertBefore(row, end))
+        }
+        tbody.toggleAttribute(ORDERED_ATTR, ordering)
+      })
     }
 
     function closeMenu(control) {
@@ -1488,6 +1537,15 @@
               <span>Hide ${label}</span>
             </label>
           `).join("")}
+          <div class="ado-pr-filter-section">
+            <div class="ado-pr-filter-section-title">Order</div>
+            ${ORDERS.map(({ key, label }) => `
+              <label class="ado-pr-filter-option" role="menuitemcheckbox">
+                <input type="checkbox" data-filter-key="${key}" ${settings[key] ? "checked" : ""} />
+                <span>${label}</span>
+              </label>
+            `).join("")}
+          </div>
         </div>
       `
 
