@@ -32,11 +32,14 @@ local M = {}
 --       pane runs, e.g. an alias for `claude agents --dangerously-skip-permissions`.
 --   newSessionConfigDir = nil           the Claude profile (CLAUDE_CONFIG_DIR) a new
 --       session from a comment thread starts in; nil = the default profile.
+--   newSessionDir = nil                 the folder that session starts in
+--       (cc-pr's CC_PR_START_DIR); nil = ~.
 M.dangerouslySkipPermissions = false
 local AGENTS_COMMAND = "claude agents"
 
 local HOME = os.getenv("HOME")
 local NEW_SESSION_CONFIG_DIR = nil
+local NEW_SESSION_DIR = nil
 local CC_PR = HOME .. "/.local/bin/cc-pr"
 -- hs.task has no login-shell PATH; cc-pr needs rg, jq and claude.
 local PATH = HOME .. "/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
@@ -475,6 +478,7 @@ end
 function M.start(name, prompt, onlyWin)
     local env = taskEnv()
     if NEW_SESSION_CONFIG_DIR then env.CLAUDE_CONFIG_DIR = NEW_SESSION_CONFIG_DIR end
+    if NEW_SESSION_DIR then env.CC_PR_START_DIR = NEW_SESSION_DIR end
     runCcPr({ "--start", name, prompt }, env, function(started)
         showInView(started, name, nil, onlyWin)
     end)
@@ -592,6 +596,9 @@ function M.setup(opts)
     if type(opts.agentsCommand) == "string" and opts.agentsCommand ~= "" then AGENTS_COMMAND = opts.agentsCommand end
     if type(opts.newSessionConfigDir) == "string" and opts.newSessionConfigDir ~= "" then
         NEW_SESSION_CONFIG_DIR = (opts.newSessionConfigDir:gsub("^~", HOME))
+    end
+    if type(opts.newSessionDir) == "string" and opts.newSessionDir ~= "" then
+        NEW_SESSION_DIR = (opts.newSessionDir:gsub("^~", HOME))
     end
     hs.urlevent.bind("cc-thread", function(_, params) sendThread(params or {}) end)
     hs.urlevent.bind("cc-pr", function(_, params)
