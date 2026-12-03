@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Azure DevOps Toolbox
 // @namespace    https://www.seldoncortex.com/
-// @version      2026-12-03.2
+// @version      2026-12-03.3
 // @description  All-in-one Azure DevOps helpers: PR dashboard filters and new-comment previews, file-path copy buttons, branch-name copy buttons, PR and work item keyboard shortcuts, open-PR-in-VS-Code, a work item modal on PR pages, a work-on-in-Claude launcher button, the Claude sessions behind a PR, a send-to-Claude-Code button on PR comment threads, and an opt-in PR review clock.
 // @author       Stan Stanislaus
 // @match        https://dev.azure.com/*
@@ -207,6 +207,70 @@
     { label: "Update from main", title: UPDATE_FROM_MAIN, request: (pr) => `${pr}: ${UPDATE_FROM_MAIN}` },
     ...PR_SKILLS.map((skill) => ({ ...skill, request: (pr) => `${skill.label} ${pr}` })),
   ]
+
+  // Where a local Claude session opens: "agents", a `claude agents` view (ado-companion
+  // has Hammerspoon type the request in), or "vscode", VS Code's Claude Code
+  // extension, through its vscode://anthropic.claude-code/open link. Chosen per
+  // browser under the session lists; until then "agents" when ado-companion says
+  // Hammerspoon is set up for it, else "vscode". (Seen with extension 2.1.332: a
+  // new session runs its request at once; an existing one gets it typed in its
+  // box. VS Code asks once whether the extension may open such links.)
+  const CLAUDE_OPEN_IN_KEY = "ado-claude-open-in"
+  let claudeOpenInGuess = null
+  function claudeOpenIn() {
+    try {
+      const chosen = GM_getValue(CLAUDE_OPEN_IN_KEY, "")
+      if (chosen === "agents" || chosen === "vscode") return Promise.resolve(chosen)
+    } catch {}
+    claudeOpenInGuess ||= localService("GET", "/pr-sessions/setup").then((r) => (r.agentsView ? "agents" : "vscode"), () => "vscode")
+    return claudeOpenInGuess
+  }
+
+  // "Open sessions in [VS Code|agents view]", for under a session list.
+  function claudeOpenInPicker() {
+    const select = document.createElement("select")
+    select.setAttribute("aria-label", "Open Claude sessions in")
+    select.style.cssText = "font:inherit;font-size:11px;margin-left:4px;"
+    for (const [value, text] of [["vscode", "VS Code"], ["agents", "agents view"]]) select.append(new Option(text, value))
+    claudeOpenIn().then((v) => (select.value = v))
+    select.addEventListener("change", () => {
+      try {
+        GM_setValue(CLAUDE_OPEN_IN_KEY, select.value)
+      } catch {}
+    })
+    const label = document.createElement("label")
+    label.append("Open sessions in", select)
+    return label
+  }
+
+  function openInVsCodeClaude(params) {
+    const query = new URLSearchParams(Object.entries(params).filter(([, v]) => v))
+    location.href = `vscode://anthropic.claude-code/open?${query}`
+  }
+
+  // Opens session `id`, with `prompt` (if any) for it; resolves to a status line.
+  async function sendToClaudeSession(id, prompt) {
+    if ((await claudeOpenIn()) === "vscode") {
+      openInVsCodeClaude({ session: id, prompt })
+      return prompt ? "Opened in VS Code with the request in its box: press Enter there to send it." : "Opening in VS Code."
+    }
+    await localService("POST", "/pr-sessions/send", { id, prompt }, 15000)
+    return prompt ? "Sent. It opens in your agents view." : "Opening in your agents view."
+  }
+
+  // A new session on PR `pr` ({ id, repo, branch?, title?, url }) asked `ask`;
+  // resolves to a status line. In VS Code the PR leads the request, except after a
+  // slash command, which only runs first (as ado-companion does for the agents view).
+  async function startClaudeSession(pr, ask) {
+    if ((await claudeOpenIn()) === "vscode") {
+      const about = `PR !${pr.id} (${[pr.repo, pr.branch && `branch ${pr.branch}`, pr.url].filter(Boolean).join(", ")})`
+      const slash = /^(\/[A-Za-z0-9:_-]+)(?:\s+(.*))?$/.exec(ask)
+      openInVsCodeClaude({ prompt: slash ? `${slash[1]} ${about}${slash[2] ? `: ${slash[2]}` : ""}` : `${about}: ${ask}` })
+      return "Started a new session in VS Code."
+    }
+    await localService("POST", "/pr-sessions/start", { pr: Number(pr.id), repo: pr.repo, branch: pr.branch, title: pr.title, prompt: ask }, 20000)
+    return "Started. It opens in your agents view."
+  }
 
   // A launcher button hands something to a program on the user's own machine.
   // The launcher is a per-browser URL template whose placeholders `fill`
@@ -3011,8 +3075,8 @@
 
     // --- Local sessions: this machine's Claude Code sessions on the PR, from the
     // local service's GET /pr-sessions (cc-pr --list), above the claude.ai links.
-    // Each opens in your agents view, or takes a request typed here, through
-    // POST /pr-sessions/send and Hammerspoon (see README). No service: no section.
+    // Each opens, or takes a request typed here, in your agents view or VS Code
+    // (claudeOpenIn). No service: no section.
     const localLoads = new Map() // PR key → Promise of rows
     const noLocal = new Set() // PR keys the local service didn't answer for (until reload)
 
@@ -3035,8 +3099,7 @@
     async function sendTo(row, prompt, status) {
       status.textContent = prompt ? "Sending…" : "Opening…"
       try {
-        await localService("POST", "/pr-sessions/send", { id: row.id, prompt }, 15000)
-        const done = prompt ? "Sent. It opens in your agents view." : "Opening in your agents view."
+        const done = await sendToClaudeSession(row.id, prompt)
         status.textContent = done
         // A success note goes after a few seconds; an error stays until the next try.
         setTimeout(() => status.textContent === done && (status.textContent = ""), 4000)
@@ -3083,7 +3146,7 @@
       const meta = [STATE(row.live), commits && `made ${commits} commit${commits === 1 ? "" : "s"}`, row.folder, row.mtime && timeAgo(new Date(row.mtime).toISOString())]
       return h("li", null,
         h("div", { class: `${LOCAL}-row` },
-          h("button", { type: "button", class: `${LOCAL}-open`, title: `${row.title}\nOpen in your agents view`, onclick: () => sendTo(row, "", status) }, row.title || "Untitled session"),
+          h("button", { type: "button", class: `${LOCAL}-open`, title: `${row.title}\nOpen this session`, onclick: () => sendTo(row, "", status) }, row.title || "Untitled session"),
           toggle),
         h("div", { class: `${SECTION_CLASS}-meta` }, meta.filter(Boolean).join(" · "), " ", status),
         composer)
@@ -3099,9 +3162,8 @@
         if (button) button.disabled = true
         status.textContent = "Starting…"
         try {
-          await localService("POST", "/pr-sessions/start",
-            { pr: Number(ctx.prId), repo: ctx.repo, branch: ctx.branch, title: ctx.title, prompt: ask }, 20000)
-          status.textContent = "Started. It opens in your agents view."
+          status.textContent = await startClaudeSession(
+            { id: ctx.prId, repo: ctx.repo, branch: ctx.branch, title: ctx.title, url: location.origin + location.pathname }, ask)
           input.value = ""
           // Listed once it has a transcript; a few seconds is plenty.
           setTimeout(refresh, 12000)
@@ -3130,7 +3192,8 @@
         toggle.setAttribute("aria-expanded", String(!composer.hidden))
         if (!composer.hidden) input.focus()
       } }, "+ New session")
-      return h("div", { class: `${LOCAL}-new` }, h("div", null, toggle, " ", status), composer)
+      return h("div", { class: `${LOCAL}-new` }, h("div", null, toggle, " ", status), composer,
+        h("div", { class: `${SECTION_CLASS}-meta` }, claudeOpenInPicker()))
     }
 
     function renderLocal(body, rows, commitsBy, pr, ctx, refresh) {
@@ -4774,8 +4837,7 @@
         if (button) button.disabled = true
         status.textContent = prompt ? "Sending…" : "Opening…"
         try {
-          await localService("POST", "/pr-sessions/send", { id: session.id, prompt }, 15000)
-          status.textContent = prompt ? "Sent. It opens in your agents view." : "Opening in your agents view."
+          status.textContent = await sendToClaudeSession(session.id, prompt)
         } catch (e) {
           status.textContent = `Couldn't: ${e.message}`
         } finally {
@@ -4792,7 +4854,7 @@
             s.links.map((l) => h("a", { href: l.href, target: "_blank", rel: "noopener noreferrer" }, l.title))),
           h("div", { class: `${CARD}-muted` },
             [s.tokens != null && `${Math.round(s.tokens / 1000)}k tokens`, s.kind === "background" ? "background session"
-              : s.kind === "interactive" ? "open in a terminal" : "terminal session"].filter(Boolean).join(" · ")))
+              : s.kind === "vscode" ? "VS Code session" : s.kind === "interactive" ? "open in a terminal" : "terminal session"].filter(Boolean).join(" · ")))
         return h("div", { class: `${CARD}-session` },
           h("div", { class: `${CARD}-row` },
             h("span", { class: `${CARD}-dot ${CARD}-dot-${s.state}`, "aria-hidden": "true" }),
@@ -4807,7 +4869,7 @@
                 h("span", { class: `${CARD}-when` }, timeAgo(new Date(s.at).toISOString()))),
               h("span", { class: `${CARD}-state ${CARD}-state-${s.state}` }, STATE_LABEL[s.state] || s.state),
               what && h("span", { class: `${CARD}-detail` }, what)),
-            h("button", { type: "button", class: `${CARD}-btn`, title: "Open in your agents view",
+            h("button", { type: "button", class: `${CARD}-btn`, title: "Open this session",
               onclick: (e) => send(s, "", e.currentTarget) }, "Open")),
           more)
       }
@@ -4819,9 +4881,8 @@
         status.textContent = "Starting…"
         try {
           const row = cardChip?.closest('a[role="row"]')
-          const title = row ? rowTitle(row) : ""
-          await localService("POST", "/pr-sessions/start", { pr: Number(pr), repo, title, prompt: ask }, 20000)
-          status.textContent = "Started. It opens in your agents view."
+          status.textContent = await startClaudeSession(
+            { id: pr, repo, title: row ? rowTitle(row) : "", url: row ? row.href.split(/[?#]/)[0] : "" }, ask)
           input.value = ""
           setTimeout(() => refresh(true), 12000)
         } catch (e) {
@@ -4858,7 +4919,7 @@
             newToggle),
           composer,
           status),
-        h("div", { class: `${CARD}-foot` }, `From ado-companion · checked ${timeAgo(new Date(checkedAt).toISOString())}`))
+        h("div", { class: `${CARD}-foot` }, `From ado-companion · checked ${timeAgo(new Date(checkedAt).toISOString())} · `, claudeOpenInPicker()))
     }
 
     async function refresh(force) {

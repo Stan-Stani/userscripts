@@ -14,6 +14,14 @@ focus timer, and `/pr/<id>` links.
 | `pr-review-sync` | Copies logged review time into a Judgment Log artifact (Stan's; optional) |
 | `install.sh` | Links the above into place and starts them with launchd |
 
+## VS Code users
+
+You don't need Hammerspoon. Install as below (skip its Hammerspoon step); the
+Toolbox then opens sessions in VS Code's Claude Code extension, which asks once
+whether it may open the Toolbox's links. Needs Node; `rg` comes from Homebrew if
+you have it, else from VS Code. Switch between VS Code and a `claude agents`
+view with "Open sessions in" under any session list.
+
 ## Install
 
 ```sh
