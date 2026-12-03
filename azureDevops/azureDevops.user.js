@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Azure DevOps Toolbox
 // @namespace    https://www.seldoncortex.com/
-// @version      2026-12-03.3
+// @version      2026-12-03.4
 // @description  All-in-one Azure DevOps helpers: PR dashboard filters and new-comment previews, file-path copy buttons, branch-name copy buttons, PR and work item keyboard shortcuts, open-PR-in-VS-Code, a work item modal on PR pages, a work-on-in-Claude launcher button, the Claude sessions behind a PR, a send-to-Claude-Code button on PR comment threads, and an opt-in PR review clock.
 // @author       Stan Stanislaus
 // @match        https://dev.azure.com/*
@@ -3092,8 +3092,9 @@
       return node
     }
 
-    const STATE = (live) =>
-      live === "background busy" ? "working" : live === "background idle" ? "idle"
+    // VS Code's Claude Code extension shows in `claude agents` as "interactive" too.
+    const STATE = (live, vscode) => vscode ? (live ? "open in VS Code" : "VS Code session")
+      : live === "background busy" ? "working" : live === "background idle" ? "idle"
         : live.startsWith("background") ? "running" : live === "interactive" ? "open in a terminal" : "stopped"
 
     async function sendTo(row, prompt, status) {
@@ -3143,7 +3144,7 @@
           if (!composer.hidden) input.focus()
         } })
       toggle.innerHTML = TERMINAL_ICON
-      const meta = [STATE(row.live), commits && `made ${commits} commit${commits === 1 ? "" : "s"}`, row.folder, row.mtime && timeAgo(new Date(row.mtime).toISOString())]
+      const meta = [STATE(row.live, row.vscode), commits && `made ${commits} commit${commits === 1 ? "" : "s"}`, row.folder, row.mtime && timeAgo(new Date(row.mtime).toISOString())]
       return h("li", null,
         h("div", { class: `${LOCAL}-row` },
           h("button", { type: "button", class: `${LOCAL}-open`, title: `${row.title}\nOpen this session`, onclick: () => sendTo(row, "", status) }, row.title || "Untitled session"),

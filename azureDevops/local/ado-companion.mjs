@@ -65,7 +65,7 @@ import { createServer } from 'node:http'
 import { homedir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { promisify } from 'node:util'
-import { grepPattern, recentSessions } from './recent-sessions.mjs'
+import { grepPattern, isVsCodeTranscript, recentSessions } from './recent-sessions.mjs'
 import { act as focusAct, advance as focusAdvance, applyIdle, initial as focusInitial, today as focusTotals, view as focusView } from './focus.mjs'
 
 const PORT = 47811
@@ -539,6 +539,7 @@ const scanPrSessions = async (pr, branch) => {
       folder: cwd && cwd !== homedir() ? basename(cwd) : '',
       mtime,
       live: live[id] || '',
+      vscode: isVsCodeTranscript(file),
       related: own.test(title || '') || own.test(basename(cwd || '')),
     }
   }).filter((r) => UUID_RE.test(r.id))

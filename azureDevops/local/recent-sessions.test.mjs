@@ -40,3 +40,16 @@ test('last replies', () => {
     '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash"}]}}'].join('\n')
   assert.equal(lastAssistantText(tail), 'answer')
 })
+
+test('VS Code transcripts are told apart', async () => {
+  const { mkdtempSync, writeFileSync } = await import('node:fs')
+  const { join } = await import('node:path')
+  const { tmpdir } = await import('node:os')
+  const { isVsCodeTranscript } = await import('./recent-sessions.mjs')
+  const dir = mkdtempSync(join(tmpdir(), 'rs-'))
+  writeFileSync(join(dir, 'v.jsonl'), '{"type":"user","entrypoint":"claude-vscode"}\n')
+  writeFileSync(join(dir, 't.jsonl'), '{"type":"user","entrypoint":"cli"}\n')
+  assert.equal(isVsCodeTranscript(join(dir, 'v.jsonl')), true)
+  assert.equal(isVsCodeTranscript(join(dir, 't.jsonl')), false)
+  assert.equal(isVsCodeTranscript(join(dir, 'missing.jsonl')), false)
+})

@@ -108,6 +108,15 @@ export function lastAssistantText(text) {
   return ''
 }
 
+// Whether VS Code's Claude Code extension wrote this transcript (it tags every entry).
+export function isVsCodeTranscript(file) {
+  try {
+    return readTail(file, 64 * 1024).includes('"entrypoint":"claude-vscode"')
+  } catch {
+    return false
+  }
+}
+
 function readTail(file, bytes) {
   const fd = openSync(file, 'r')
   try {
