@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Azure DevOps Toolbox
 // @namespace    https://www.seldoncortex.com/
-// @version      2026-12-03.5
+// @version      2026-12-03.6
 // @description  All-in-one Azure DevOps helpers: PR dashboard filters and new-comment previews, file-path copy buttons, branch-name copy buttons, PR and work item keyboard shortcuts, open-PR-in-VS-Code, a work item modal on PR pages, a work-on-in-Claude launcher button, the Claude sessions behind a PR, a send-to-Claude-Code button on PR comment threads, and an opt-in PR review clock.
 // @author       Stan Stanislaus
 // @match        https://dev.azure.com/*
@@ -252,7 +252,13 @@
   // A session made in VS Code always opens there: the agents view can't reach it.
   async function sendToClaudeSession(id, prompt, madeInVsCode) {
     if (madeInVsCode || (await claudeOpenIn()) === "vscode") {
-      openInVsCodeClaude({ session: id, prompt })
+      // ado-companion opens it in the VS Code window that has the session's folder;
+      // a link from here lands in the last window used.
+      try {
+        await localService("POST", "/pr-sessions/vscode", { id, prompt }, 15000)
+      } catch {
+        openInVsCodeClaude({ session: id, prompt })
+      }
       return prompt ? "Opened in VS Code with the request in its box: press Enter there to send it." : "Opening in VS Code."
     }
     await localService("POST", "/pr-sessions/send", { id, prompt }, 15000)

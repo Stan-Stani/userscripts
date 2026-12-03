@@ -43,6 +43,7 @@
  *   GET  /pr-sessions?pr=<id>[&branch=<name>]  → the PR's local Claude Code sessions (cc-pr --list)
  *   POST /pr-sessions/send {"id": "<session uuid>", "prompt"?: "…"}
  *   POST /pr-sessions/start {"pr", "repo", "branch"?, "title"?, "prompt"}  a new session on the PR
+ *   POST /pr-sessions/vscode {"id", "prompt"?}  the session in VS Code, in the window with its folder
  *   GET  /pr-sessions/setup  → {"agentsView": <Hammerspoon can open sessions in `claude agents`>}
  *   GET  /pr-sessions/recent?prs=<id>,<id>…  → {"prs": {"<id>": [session…]}}: the
  *        sessions active on those PRs in the last day and what each is doing, for
@@ -60,7 +61,7 @@
  */
 import { execFile, execFileSync, spawn } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { appendFileSync, existsSync, readFileSync, readdirSync, statSync, writeFileSync, mkdirSync } from 'node:fs'
+import { appendFileSync, closeSync, existsSync, openSync, readFileSync, readSync, readdirSync, statSync, writeFileSync, mkdirSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { homedir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
@@ -630,7 +631,8 @@ const handlePrSessions = async (req, res, url) => {
     return sendJson(res, 200, await prSessions(pr, branch))
   }
   const start = url.pathname === '/pr-sessions/start'
-  if ((url.pathname !== '/pr-sessions/send' && !start) || req.method !== 'POST') return sendJson(res, 404, { error: 'not found' })
+  const vscode = url.pathname === '/pr-sessions/vscode'
+  if ((url.pathname !== '/pr-sessions/send' && !start && !vscode) || req.method !== 'POST') return sendJson(res, 404, { error: 'not found' })
   if (req.headers['x-ado-toolbox'] !== '1' || !String(req.headers['content-type']).startsWith('application/json')) {
     return sendJson(res, 403, { error: 'JSON with X-ADO-Toolbox: 1 only' })
   }
@@ -645,9 +647,46 @@ const handlePrSessions = async (req, res, url) => {
   const file = transcriptOf(body.id)
   if (!file) return sendJson(res, 404, { error: 'no such session' })
   const prompt = oneLine(body.prompt, 2000)
+  if (vscode) return openInVsCode(res, body.id, file, prompt)
   const title = [...listCache.values()].flatMap((c) => c.rows).find((r) => r.id === body.id)?.title || 'The session'
   const said = await askHammerspoon({ file, title, prompt })
   return said === 'ok' ? sendJson(res, 200, { ok: true, title }) : sendJson(res, 502, { error: said || 'Hammerspoon said nothing' })
+}
+
+// The folder a session ran in, from its transcript's first entries.
+const sessionCwd = (file) => {
+  const fd = openSync(file, 'r')
+  try {
+    const buf = Buffer.alloc(256 * 1024)
+    const text = buf.toString('utf8', 0, readSync(fd, buf, 0, buf.length, 0))
+    for (const line of text.split('\n')) {
+      try {
+        const cwd = JSON.parse(line).cwd
+        if (typeof cwd === 'string' && cwd.startsWith('/')) return cwd
+      } catch {
+        /* the last line is usually cut off */
+      }
+    }
+    return ''
+  } finally {
+    closeSync(fd)
+  }
+}
+
+// POST /pr-sessions/vscode {id, prompt?}: the session in VS Code's Claude Code
+// extension. Its vscode:// link lands in whichever VS Code window was used last, so
+// for a session made in VS Code this first opens its folder, which focuses the
+// window that has it open (or opens one).
+const VSCODE_FOCUS_MS = 1000
+const openInVsCode = async (res, id, file, prompt) => {
+  const cwd = isVsCodeTranscript(file) && sessionCwd(file)
+  if (cwd && existsSync(cwd)) {
+    await runTool('/usr/bin/open', ['-a', 'Visual Studio Code', cwd], TOOL_ENV, 10000)
+    await new Promise((r) => setTimeout(r, VSCODE_FOCUS_MS))
+  }
+  const query = new URLSearchParams(prompt ? { session: id, prompt } : { session: id })
+  await runTool('/usr/bin/open', [`vscode://anthropic.claude-code/open?${query}`], TOOL_ENV, 10000)
+  return sendJson(res, 200, { ok: true })
 }
 
 // One line: a newline typed into Claude Code's prompt would send it early.
