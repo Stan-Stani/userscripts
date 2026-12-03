@@ -44,6 +44,7 @@
  *   POST /pr-sessions/send {"id": "<session uuid>", "prompt"?: "…"}
  *   POST /pr-sessions/start {"pr", "repo", "branch"?, "title"?, "prompt"}  a new session on the PR
  *   POST /pr-sessions/vscode {"id", "prompt"?}  the session in VS Code, in the window with its folder
+ *   POST /pr-sessions/vscode {"repo", "branch"?, "prompt"}  a new one, in the PR's checkout (vscode-folder.mjs)
  *   GET  /pr-sessions/setup  → {"agentsView": <Hammerspoon can open sessions in `claude agents`>}
  *   GET  /pr-sessions/recent?prs=<id>,<id>…  → {"prs": {"<id>": [session…]}}: the
  *        sessions active on those PRs in the last day and what each is doing, for
@@ -61,12 +62,13 @@
  */
 import { execFile, execFileSync, spawn } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { appendFileSync, closeSync, existsSync, openSync, readFileSync, readSync, readdirSync, statSync, writeFileSync, mkdirSync } from 'node:fs'
+import { appendFileSync, existsSync, readFileSync, readdirSync, statSync, writeFileSync, mkdirSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { homedir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { promisify } from 'node:util'
 import { grepPattern, isVsCodeTranscript, recentSessions } from './recent-sessions.mjs'
+import { prFolder, recentSessionFolders, transcriptCwd } from './vscode-folder.mjs'
 import { act as focusAct, advance as focusAdvance, applyIdle, initial as focusInitial, today as focusTotals, view as focusView } from './focus.mjs'
 
 const PORT = 47811
@@ -643,6 +645,7 @@ const handlePrSessions = async (req, res, url) => {
     return sendJson(res, 400, { error: 'bad JSON' })
   }
   if (start) return startPrSession(res, body)
+  if (vscode && body?.id == null) return startInVsCode(res, body)
   if (!UUID_RE.test(body?.id)) return sendJson(res, 400, { error: 'bad id' })
   const file = transcriptOf(body.id)
   if (!file) return sendJson(res, 404, { error: 'no such session' })
@@ -653,40 +656,39 @@ const handlePrSessions = async (req, res, url) => {
   return said === 'ok' ? sendJson(res, 200, { ok: true, title }) : sendJson(res, 502, { error: said || 'Hammerspoon said nothing' })
 }
 
-// The folder a session ran in, from its transcript's first entries.
-const sessionCwd = (file) => {
-  const fd = openSync(file, 'r')
-  try {
-    const buf = Buffer.alloc(256 * 1024)
-    const text = buf.toString('utf8', 0, readSync(fd, buf, 0, buf.length, 0))
-    for (const line of text.split('\n')) {
-      try {
-        const cwd = JSON.parse(line).cwd
-        if (typeof cwd === 'string' && cwd.startsWith('/')) return cwd
-      } catch {
-        /* the last line is usually cut off */
-      }
-    }
-    return ''
-  } finally {
-    closeSync(fd)
-  }
-}
-
-// POST /pr-sessions/vscode {id, prompt?}: the session in VS Code's Claude Code
-// extension. Its vscode:// link lands in whichever VS Code window was used last, so
-// for a session made in VS Code this first opens its folder, which focuses the
-// window that has it open (or opens one).
+// POST /pr-sessions/vscode: a session in VS Code's Claude Code extension. Its
+// vscode:// link lands in whichever VS Code window was used last, so this first
+// opens the right folder, which focuses the window that has it (or opens one):
+//   {id, prompt?}  an existing session made in VS Code, in the folder it ran in
+//   {repo, branch?, prompt}  a new session, in the PR's checkout (vscode-folder.mjs)
 const VSCODE_FOCUS_MS = 1000
-const openInVsCode = async (res, id, file, prompt) => {
-  const cwd = isVsCodeTranscript(file) && sessionCwd(file)
-  if (cwd && existsSync(cwd)) {
-    await runTool('/usr/bin/open', ['-a', 'Visual Studio Code', cwd], TOOL_ENV, 10000)
+const PR_FOLDER_DAYS = 30
+const openVsCodeLink = async (folder, params) => {
+  if (folder && existsSync(folder)) {
+    await runTool('/usr/bin/open', ['-a', 'Visual Studio Code', folder], TOOL_ENV, 10000)
     await new Promise((r) => setTimeout(r, VSCODE_FOCUS_MS))
   }
-  const query = new URLSearchParams(prompt ? { session: id, prompt } : { session: id })
-  await runTool('/usr/bin/open', [`vscode://anthropic.claude-code/open?${query}`], TOOL_ENV, 10000)
+  await runTool('/usr/bin/open', [`vscode://anthropic.claude-code/open?${new URLSearchParams(params)}`], TOOL_ENV, 10000)
+}
+const openInVsCode = async (res, id, file, prompt) => {
+  await openVsCodeLink(isVsCodeTranscript(file) && transcriptCwd(file), prompt ? { session: id, prompt } : { session: id })
   return sendJson(res, 200, { ok: true })
+}
+const startInVsCode = async (res, body) => {
+  const repo = String(body?.repo ?? '')
+  const branch = String(body?.branch ?? '')
+  const prompt = oneLine(body?.prompt, 2000)
+  if (!REPO_RE.test(repo) || (branch && !BRANCH_RE.test(branch)) || !prompt) {
+    return sendJson(res, 400, { error: 'repo and prompt (and an optional branch) please' })
+  }
+  const folder = await prFolder({
+    repo,
+    branch,
+    folders: recentSessionFolders(Date.now() - PR_FOLDER_DAYS * 24 * 3600 * 1000),
+    git: (cwd, args) => runTool('git', ['-C', cwd, ...args], TOOL_ENV, 5000),
+  })
+  await openVsCodeLink(folder, { prompt })
+  return sendJson(res, 200, { ok: true, folder })
 }
 
 // One line: a newline typed into Claude Code's prompt would send it early.

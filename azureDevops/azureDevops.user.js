@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Azure DevOps Toolbox
 // @namespace    https://www.seldoncortex.com/
-// @version      2026-12-03.6
+// @version      2026-12-03.7
 // @description  All-in-one Azure DevOps helpers: PR dashboard filters and new-comment previews, file-path copy buttons, branch-name copy buttons, PR and work item keyboard shortcuts, open-PR-in-VS-Code, a work item modal on PR pages, a work-on-in-Claude launcher button, the Claude sessions behind a PR, a send-to-Claude-Code button on PR comment threads, and an opt-in PR review clock.
 // @author       Stan Stanislaus
 // @match        https://dev.azure.com/*
@@ -265,15 +265,37 @@
     return prompt ? "Sent. It opens in your agents view." : "Opening in your agents view."
   }
 
+  // A PR's source branch ("feature/x"), from ADO's API; "" if unknown. `url` is
+  // the PR's page.
+  async function prSourceBranch(url) {
+    const m = /^(.*)\/_git\/([^/?#]+)\/pullrequest\/(\d+)/.exec(url || "")
+    if (!m) return ""
+    try {
+      const r = await fetch(`${m[1]}/_apis/git/repositories/${m[2]}/pullrequests/${m[3]}?api-version=7.0`, { credentials: "include" })
+      return r.ok ? String((await r.json()).sourceRefName || "").replace(/^refs\/heads\//, "") : ""
+    } catch {
+      return ""
+    }
+  }
+
   // A new session on PR `pr` ({ id, repo, branch?, title?, url }) asked `ask`;
   // resolves to a status line. In VS Code the PR leads the request, except after a
-  // slash command, which only runs first (as ado-companion does for the agents view).
+  // slash command, which only runs first (as ado-companion does for the agents view),
+  // and ado-companion opens it in the window for the PR's checkout; a link from here
+  // lands in the last window used.
   async function startClaudeSession(pr, ask) {
     if ((await claudeOpenIn()) === "vscode") {
-      const about = `PR !${pr.id} (${[pr.repo, pr.branch && `branch ${pr.branch}`, pr.url].filter(Boolean).join(", ")})`
+      const branch = pr.branch || (await prSourceBranch(pr.url))
+      const about = `PR !${pr.id} (${[pr.repo, branch && `branch ${branch}`, pr.url].filter(Boolean).join(", ")})`
       const slash = /^(\/[A-Za-z0-9:_-]+)(?:\s+(.*))?$/.exec(ask)
-      openInVsCodeClaude({ prompt: slash ? `${slash[1]} ${about}${slash[2] ? `: ${slash[2]}` : ""}` : `${about}: ${ask}` })
-      return "Started a new session in VS Code."
+      const prompt = slash ? `${slash[1]} ${about}${slash[2] ? `: ${slash[2]}` : ""}` : `${about}: ${ask}`
+      try {
+        const { folder } = await localService("POST", "/pr-sessions/vscode", { repo: pr.repo, branch, prompt }, 20000)
+        return folder ? `Started a new session in VS Code, in ${folder.split("/").pop()}.` : "Started a new session in VS Code."
+      } catch {
+        openInVsCodeClaude({ prompt })
+        return "Started a new session in VS Code."
+      }
     }
     await localService("POST", "/pr-sessions/start", { pr: Number(pr.id), repo: pr.repo, branch: pr.branch, title: pr.title, prompt: ask }, 20000)
     return "Started. It opens in your agents view."

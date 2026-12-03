@@ -11,6 +11,7 @@ focus timer, and `/pr/<id>` links.
 | `focus.lua` | Hammerspoon module: the focus timer in the menu bar |
 | `focus.mjs` | The focus timer's rules, used by `ado-companion.mjs` (tests: `node --test focus.test.mjs`) |
 | `recent-sessions.mjs` | Which PRs your Claude sessions worked on in the last day, for the PR list (tests: `node --test recent-sessions.test.mjs`) |
+| `vscode-folder.mjs` | Which folder a new VS Code session on a PR opens in: the PR branch's worktree, else your latest checkout of the repo (tests: `node --test vscode-folder.test.mjs`) |
 | `pr-review-sync` | Copies logged review time into a Judgment Log artifact (Stan's; optional) |
 | `install.sh` | Links the above into place and starts them with launchd |
 
@@ -58,6 +59,7 @@ userscript can write.
 | `POST /pr-sessions/send` | Opens a session, typing a request into it |
 | `POST /pr-sessions/start` | Starts a new session on a PR with a request |
 | `GET /pr-sessions/recent?prs=<id>,…` | Sessions active on those PRs in the last day: state, what each is doing, its last reply |
+| `POST /pr-sessions/vscode` | Opens a session in VS Code, in the window for its folder; `{repo, branch?, prompt}` starts a new one in the PR's checkout |
 | `GET /idle` | Seconds since the last keyboard or mouse input |
 | `GET`/`POST /review-sessions` | The review clock's log |
 | `GET`/`POST /focus` | The focus timer: its state and today's totals, and its actions |
