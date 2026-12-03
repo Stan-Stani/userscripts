@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Azure DevOps Toolbox
 // @namespace    https://www.seldoncortex.com/
-// @version      2026-12-02.1
+// @version      2026-12-03.1
 // @description  All-in-one Azure DevOps helpers: PR dashboard filters and new-comment previews, file-path copy buttons, branch-name copy buttons, PR and work item keyboard shortcuts, open-PR-in-VS-Code, a work item modal on PR pages, a work-on-in-Claude launcher button, the Claude sessions behind a PR, a send-to-Claude-Code button on PR comment threads, and an opt-in PR review clock.
 // @author       Stan Stanislaus
 // @match        https://dev.azure.com/*
@@ -1371,6 +1371,8 @@
   // move drafts below the other PRs. ADO renders the rows with React, so they
   // are moved inside their table only when out of place, and put back in ADO's
   // own order (each row's data-row-index) when the options are turned off.
+  // "Reload when I come back" (off by default) reloads the page when its tab is
+  // shown again after RELOAD_AFTER_MS hidden, unless a menu is open or you're typing.
   // ============================================================
   function createPrDashboardFilters() {
     const SETTINGS_KEY = "ado-pr-dashboard-filters"
@@ -1378,7 +1380,9 @@
     const RULES_ID = "ado-pr-filter-rules"
     const ORDERED_ATTR = "data-ado-pr-ordered"
     const DRAFT_PILL = ".repos-pr-list-draft-pill"
+    const RELOAD_AFTER_MS = 2 * 60 * 1000
     let processScheduled = false
+    let hiddenAt = document.hidden ? Date.now() : null
     const FILTERS = [
       { key: "draft", label: "Drafts", selector: DRAFT_PILL },
       { key: "autoComplete", label: "Auto-complete", selector: ".repos-pr-list-auto-complete-pill" },
@@ -1394,6 +1398,7 @@
       conflicts: false,
       byUpdate: false,
       draftsLast: false,
+      reloadOnReturn: false,
     }
 
     const STYLES = `
@@ -1546,6 +1551,13 @@
               </label>
             `).join("")}
           </div>
+          <div class="ado-pr-filter-section">
+            <label class="ado-pr-filter-option" role="menuitemcheckbox"
+                   title="After ${RELOAD_AFTER_MS / 60000}+ minutes on another tab">
+              <input type="checkbox" data-filter-key="reloadOnReturn" ${settings.reloadOnReturn ? "checked" : ""} />
+              <span>Reload when I come back</span>
+            </label>
+          </div>
         </div>
       `
 
@@ -1582,6 +1594,23 @@
       commandBar.prepend(control)
     }
 
+    function reloadOnReturn() {
+      if (document.hidden) {
+        hiddenAt = Date.now()
+        return
+      }
+      const away = hiddenAt === null ? 0 : Date.now() - hiddenAt
+      hiddenAt = null
+      if (away < RELOAD_AFTER_MS || !getSettings().reloadOnReturn) return
+      // In-app navigation may have left this list since init.
+      if (!location.pathname.endsWith("/_pulls")) return
+      const menu = document.querySelector(`#${CONTROL_ID} .ado-pr-filter-menu`)
+      if (menu && !menu.hidden) return
+      const active = document.activeElement
+      if (active?.matches?.("input:not([type=checkbox]), textarea, select, [contenteditable]")) return
+      location.reload()
+    }
+
     function scheduleProcess() {
       if (processScheduled) return
       processScheduled = true
@@ -1595,7 +1624,10 @@
     return {
       name: "PR Dashboard Filters",
       match: (url) => new URL(url).pathname.endsWith("/_pulls"),
-      init() { injectStyle(STYLES) },
+      init() {
+        injectStyle(STYLES)
+        document.addEventListener("visibilitychange", reloadOnReturn)
+      },
       process: scheduleProcess,
     }
   }
