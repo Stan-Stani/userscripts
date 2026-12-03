@@ -11,7 +11,10 @@
 // Background sessions (`claude agents`) keep <profile>/jobs/<id>/state.json,
 // which says whether one is working, blocked on you, done or failed, what it's
 // doing in one line, and what it made; timeline.jsonl holds each turn's reply.
-// Terminal sessions have only their transcript: their last reply and its time.
+// Other sessions (a terminal, VS Code's extension) have only their transcript:
+// their last reply and its time, and "working" while it's still being written.
+// Whether one waits on you can't be told from it: a tool call waiting for your
+// OK looks the same as one still running.
 import { closeSync, existsSync, openSync, readFileSync, readSync, readdirSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, join } from 'node:path'
@@ -21,7 +24,7 @@ export const WINDOW_MS = 24 * 3600 * 1000
 // most likely stopped without saying so. (It reports each step, so a long test
 // run is the usual quiet stretch.)
 const STALE_WORKING_MS = 30 * 60 * 1000
-// A terminal session whose transcript grew this recently is mid-turn.
+// A session without a state file whose transcript grew this recently is mid-turn.
 const TERMINAL_WORKING_MS = 90 * 1000
 const MAX_REPLY = 4000
 const MAX_LINKS = 4
@@ -273,13 +276,12 @@ export async function recentSessions({ prs, grep, live, now = Date.now() }) {
       }
       const title = titleOf(t.file)
       if (EXCLUDE_TITLE.test(title)) continue
-      const open = live[t.id] === 'interactive'
       session = {
         id: t.id,
         job: null,
-        kind: open ? 'interactive' : '',
+        kind: tail.includes('"entrypoint":"claude-vscode"') ? 'vscode' : live[t.id] === 'interactive' ? 'interactive' : '',
         title: title.slice(0, 120),
-        state: open && now - t.mtime < TERMINAL_WORKING_MS ? 'working' : 'done',
+        state: now - t.mtime < TERMINAL_WORKING_MS ? 'working' : 'done',
         detail: '',
         at: t.mtime,
         tokens: null,

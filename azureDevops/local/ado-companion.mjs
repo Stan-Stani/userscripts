@@ -43,6 +43,7 @@
  *   GET  /pr-sessions?pr=<id>[&branch=<name>]  → the PR's local Claude Code sessions (cc-pr --list)
  *   POST /pr-sessions/send {"id": "<session uuid>", "prompt"?: "…"}
  *   POST /pr-sessions/start {"pr", "repo", "branch"?, "title"?, "prompt"}  a new session on the PR
+ *   GET  /pr-sessions/setup  → {"agentsView": <Hammerspoon can open sessions in `claude agents`>}
  *   GET  /pr-sessions/recent?prs=<id>,<id>…  → {"prs": {"<id>": [session…]}}: the
  *        sessions active on those PRs in the last day and what each is doing, for
  *        the PR list (recent-sessions.mjs)
@@ -445,9 +446,18 @@ const handleFocus = async (req, res) => {
 // --- a PR's local Claude Code sessions ---
 const CC_PR = join(homedir(), '.local/bin/cc-pr')
 const HS = '/opt/homebrew/bin/hs'
+// Without Homebrew's rg, VS Code's own copy (cc-pr and the PR list's scan need one).
+const VSCODE_APP = '/Applications/Visual Studio Code.app/Contents/Resources/app'
+const RG_DIR = [
+  '/opt/homebrew/bin',
+  '/usr/local/bin',
+  `${VSCODE_APP}/node_modules.asar.unpacked/@vscode/ripgrep-universal/bin/darwin-${process.arch}`,
+  `${VSCODE_APP}/node_modules.asar.unpacked/@vscode/ripgrep/bin`,
+  `${VSCODE_APP}/node_modules/@vscode/ripgrep/bin`,
+].find((dir) => existsSync(join(dir, 'rg'))) || ''
 const REQUESTS = join(homedir(), '.cache/cc-pr/requests')
 // launchd's PATH lacks cc-pr's tools (rg, jq, claude).
-const TOOL_ENV = { ...process.env, PATH: `${join(homedir(), '.local/bin')}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin` }
+const TOOL_ENV = { ...process.env, PATH: `${join(homedir(), '.local/bin')}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin${RG_DIR ? `:${RG_DIR}` : ''}` }
 const PR_ID_RE = /^\d{1,9}$/
 const BRANCH_RE = /^[A-Za-z0-9._/-]{1,200}$/
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
@@ -564,7 +574,7 @@ const transcriptOf = (id) => {
 
 // GET /pr-sessions/recent?prs=…: one scan of the last day's transcripts for all the
 // PRs a list shows, shared by callers and kept RECENT_TTL_MS.
-const RG = ['/opt/homebrew/bin/rg', '/usr/local/bin/rg'].find((p) => existsSync(p)) || 'rg'
+const RG = RG_DIR ? join(RG_DIR, 'rg') : 'rg'
 const MAX_RECENT_PRS = 400
 const RECENT_TTL_MS = 15000
 const recentCache = new Map() // sorted ids → { at, prs }
@@ -599,7 +609,12 @@ const recentPrSessions = async (prs) => {
   return recentScans.get(key)
 }
 
+// Whether sessions can open in a `claude agents` view: Hammerspoon with ccpr.lua.
+// Without it the Toolbox opens them in VS Code's Claude Code extension.
+const agentsViewReady = () => existsSync(HS) && existsSync(join(homedir(), '.hammerspoon/ccpr.lua'))
+
 const handlePrSessions = async (req, res, url) => {
+  if (url.pathname === '/pr-sessions/setup' && req.method === 'GET') return sendJson(res, 200, { agentsView: agentsViewReady() })
   if (url.pathname === '/pr-sessions/recent' && req.method === 'GET') {
     const ids = (url.searchParams.get('prs') || '').split(',').filter(Boolean)
     if (!ids.length || ids.length > MAX_RECENT_PRS || !ids.every((id) => PR_ID_RE.test(id))) {
