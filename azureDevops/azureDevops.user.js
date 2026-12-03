@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Azure DevOps Toolbox
 // @namespace    https://www.seldoncortex.com/
-// @version      2026-12-03.4
+// @version      2026-12-03.5
 // @description  All-in-one Azure DevOps helpers: PR dashboard filters and new-comment previews, file-path copy buttons, branch-name copy buttons, PR and work item keyboard shortcuts, open-PR-in-VS-Code, a work item modal on PR pages, a work-on-in-Claude launcher button, the Claude sessions behind a PR, a send-to-Claude-Code button on PR comment threads, and an opt-in PR review clock.
 // @author       Stan Stanislaus
 // @match        https://dev.azure.com/*
@@ -249,8 +249,9 @@
   }
 
   // Opens session `id`, with `prompt` (if any) for it; resolves to a status line.
-  async function sendToClaudeSession(id, prompt) {
-    if ((await claudeOpenIn()) === "vscode") {
+  // A session made in VS Code always opens there: the agents view can't reach it.
+  async function sendToClaudeSession(id, prompt, madeInVsCode) {
+    if (madeInVsCode || (await claudeOpenIn()) === "vscode") {
       openInVsCodeClaude({ session: id, prompt })
       return prompt ? "Opened in VS Code with the request in its box: press Enter there to send it." : "Opening in VS Code."
     }
@@ -3100,7 +3101,7 @@
     async function sendTo(row, prompt, status) {
       status.textContent = prompt ? "Sending…" : "Opening…"
       try {
-        const done = await sendToClaudeSession(row.id, prompt)
+        const done = await sendToClaudeSession(row.id, prompt, row.vscode)
         status.textContent = done
         // A success note goes after a few seconds; an error stays until the next try.
         setTimeout(() => status.textContent === done && (status.textContent = ""), 4000)
@@ -4838,7 +4839,7 @@
         if (button) button.disabled = true
         status.textContent = prompt ? "Sending…" : "Opening…"
         try {
-          status.textContent = await sendToClaudeSession(session.id, prompt)
+          status.textContent = await sendToClaudeSession(session.id, prompt, session.kind === "vscode")
         } catch (e) {
           status.textContent = `Couldn't: ${e.message}`
         } finally {
