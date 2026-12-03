@@ -10,6 +10,7 @@ focus timer, and `/pr/<id>` links.
 | `ccpr.lua` | Hammerspoon module: opens Claude sessions in your `claude agents` view and types requests into them |
 | `focus.lua` | Hammerspoon module: the focus timer in the menu bar |
 | `focus.mjs` | The focus timer's rules, used by `ado-companion.mjs` (tests: `node --test focus.test.mjs`) |
+| `recent-sessions.mjs` | Which PRs your Claude sessions worked on in the last day, for the PR list (tests: `node --test recent-sessions.test.mjs`) |
 | `pr-review-sync` | Copies logged review time into a Judgment Log artifact (Stan's; optional) |
 | `install.sh` | Links the above into place and starts them with launchd |
 
@@ -48,6 +49,7 @@ userscript can write.
 | `GET /pr-sessions?pr=<id>&branch=<name>` | The PR's local Claude Code sessions |
 | `POST /pr-sessions/send` | Opens a session, typing a request into it |
 | `POST /pr-sessions/start` | Starts a new session on a PR with a request |
+| `GET /pr-sessions/recent?prs=<id>,…` | Sessions active on those PRs in the last day: state, what each is doing, its last reply |
 | `GET /idle` | Seconds since the last keyboard or mouse input |
 | `GET`/`POST /review-sessions` | The review clock's log |
 | `GET`/`POST /focus` | The focus timer: its state and today's totals, and its actions |

@@ -43,6 +43,9 @@
  *   GET  /pr-sessions?pr=<id>[&branch=<name>]  → the PR's local Claude Code sessions (cc-pr --list)
  *   POST /pr-sessions/send {"id": "<session uuid>", "prompt"?: "…"}
  *   POST /pr-sessions/start {"pr", "repo", "branch"?, "title"?, "prompt"}  a new session on the PR
+ *   GET  /pr-sessions/recent?prs=<id>,<id>…  → {"prs": {"<id>": [session…]}}: the
+ *        sessions active on those PRs in the last day and what each is doing, for
+ *        the PR list (recent-sessions.mjs)
  * The POST (same JSON + header rule) hands the session, and the request typed on
  * the PR page, to Hammerspoon's ccpr.request, which opens it in an agents view
  * and types the request there.
@@ -61,6 +64,7 @@ import { createServer } from 'node:http'
 import { homedir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { promisify } from 'node:util'
+import { grepPattern, recentSessions } from './recent-sessions.mjs'
 import { act as focusAct, advance as focusAdvance, applyIdle, initial as focusInitial, today as focusTotals, view as focusView } from './focus.mjs'
 
 const PORT = 47811
@@ -558,7 +562,51 @@ const transcriptOf = (id) => {
   return null
 }
 
+// GET /pr-sessions/recent?prs=…: one scan of the last day's transcripts for all the
+// PRs a list shows, shared by callers and kept RECENT_TTL_MS.
+const RG = ['/opt/homebrew/bin/rg', '/usr/local/bin/rg'].find((p) => existsSync(p)) || 'rg'
+const MAX_RECENT_PRS = 400
+const RECENT_TTL_MS = 15000
+const recentCache = new Map() // sorted ids → { at, prs }
+const recentScans = new Map() // sorted ids → the scan in flight
+
+const grepMentions = (prs) => async (files) => {
+  try {
+    // -M: a line this long is tool output, which never counts; rg prints a stub for it.
+    const out = await runTool(RG, ['-i', '--no-messages', '--with-filename', '--no-heading', '--no-line-number',
+      '-M', '200000', '-e', grepPattern(prs), ...files], TOOL_ENV, LIST_TIMEOUT_MS)
+    return out.split('\n').filter(Boolean)
+  } catch (e) {
+    if (/exited 1:/.test(e.message)) return [] // no match
+    throw e
+  }
+}
+
+const recentPrSessions = async (prs) => {
+  const key = prs.join(',')
+  const hit = recentCache.get(key)
+  if (hit && Date.now() - hit.at < RECENT_TTL_MS) return hit.prs
+  if (!recentScans.has(key)) {
+    recentScans.set(key, liveSessions()
+      .then((live) => recentSessions({ prs, grep: grepMentions(prs), live }))
+      .then((found) => {
+        for (const [k, v] of recentCache) if (Date.now() - v.at > RECENT_TTL_MS) recentCache.delete(k)
+        recentCache.set(key, { at: Date.now(), prs: found })
+        return found
+      })
+      .finally(() => recentScans.delete(key)))
+  }
+  return recentScans.get(key)
+}
+
 const handlePrSessions = async (req, res, url) => {
+  if (url.pathname === '/pr-sessions/recent' && req.method === 'GET') {
+    const ids = (url.searchParams.get('prs') || '').split(',').filter(Boolean)
+    if (!ids.length || ids.length > MAX_RECENT_PRS || !ids.every((id) => PR_ID_RE.test(id))) {
+      return sendJson(res, 400, { error: `prs=<id>,<id>… (up to ${MAX_RECENT_PRS})` })
+    }
+    return sendJson(res, 200, { prs: await recentPrSessions([...new Set(ids)].sort()) })
+  }
   if (url.pathname === '/pr-sessions' && req.method === 'GET') {
     const pr = url.searchParams.get('pr') || ''
     const branch = url.searchParams.get('branch') || ''
@@ -645,7 +693,7 @@ createServer(async (req, res) => {
       return sendJson(res, 500, { error: e.message })
     }
   }
-  if (url.pathname === '/pr-sessions' || url.pathname === '/pr-sessions/send' || url.pathname === '/pr-sessions/start') {
+  if (url.pathname === '/pr-sessions' || url.pathname.startsWith('/pr-sessions/')) {
     try {
       return await handlePrSessions(req, res, url)
     } catch (e) {
