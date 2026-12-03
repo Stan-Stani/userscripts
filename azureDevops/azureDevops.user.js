@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Azure DevOps Toolbox
 // @namespace    https://www.seldoncortex.com/
-// @version      2026-12-03.1
+// @version      2026-12-03.2
 // @description  All-in-one Azure DevOps helpers: PR dashboard filters and new-comment previews, file-path copy buttons, branch-name copy buttons, PR and work item keyboard shortcuts, open-PR-in-VS-Code, a work item modal on PR pages, a work-on-in-Claude launcher button, the Claude sessions behind a PR, a send-to-Claude-Code button on PR comment threads, and an opt-in PR review clock.
 // @author       Stan Stanislaus
 // @match        https://dev.azure.com/*
@@ -193,6 +193,20 @@
     <rect x="1.5" y="2.5" width="13" height="11" rx="1.5"/>
     <path d="M4.5 6l2.5 2-2.5 2M8.5 10.5h3"/>
   </svg>`
+
+  // Requests the local Claude sessions features (10 and 13) send a PR's session.
+  const UPDATE_FROM_MAIN = "Update this PR's branch from main and push it."
+  // Skills a session runs on the PR (local skills; see README). A slash command only
+  // runs when it leads the prompt, so it takes the PR as its argument.
+  const PR_SKILLS = [
+    { label: "/retest-pr", title: "Re-test the PR: check its review threads were addressed, verify the fixes in the browser, leave the stack running" },
+    { label: "/mechanical-jake", title: "Pre-review the PR for the comments its lead reviewer is likely to leave" },
+  ]
+  // One-click requests to a session; `pr` is "PR !12309 (CoreAPI)".
+  const QUICK_REQUESTS = [
+    { label: "Update from main", title: UPDATE_FROM_MAIN, request: (pr) => `${pr}: ${UPDATE_FROM_MAIN}` },
+    ...PR_SKILLS.map((skill) => ({ ...skill, request: (pr) => `${skill.label} ${pr}` })),
+  ]
 
   // A launcher button hands something to a program on the user's own machine.
   // The launcher is a per-browser URL template whose placeholders `fill`
@@ -2999,18 +3013,6 @@
     // local service's GET /pr-sessions (cc-pr --list), above the claude.ai links.
     // Each opens in your agents view, or takes a request typed here, through
     // POST /pr-sessions/send and Hammerspoon (see README). No service: no section.
-    const UPDATE_FROM_MAIN = "Update this PR's branch from main and push it."
-    // Skills a session runs on the PR (local skills; see README). A slash command only
-    // runs when it leads the prompt, so it takes the PR as its argument.
-    const PR_SKILLS = [
-      { label: "/retest-pr", title: "Re-test the PR: check its review threads were addressed, verify the fixes in the browser, leave the stack running" },
-      { label: "/mechanical-jake", title: "Pre-review the PR for the comments its lead reviewer is likely to leave" },
-    ]
-    // One-click requests under a session's request box; `pr` is "PR !12309 (CoreAPI)".
-    const QUICK_REQUESTS = [
-      { label: "Update from main", title: UPDATE_FROM_MAIN, request: (pr) => `${pr}: ${UPDATE_FROM_MAIN}` },
-      ...PR_SKILLS.map((skill) => ({ ...skill, request: (pr) => `${skill.label} ${pr}` })),
-    ]
     const localLoads = new Map() // PR key → Promise of rows
     const noLocal = new Set() // PR keys the local service didn't answer for (until reload)
 
@@ -4430,6 +4432,487 @@
   }
 
   // ============================================================
+  // Feature 13: PR List Claude Sessions
+  // On My pull requests, a chip beside a PR's pills when one of your local Claude
+  // Code sessions worked on it in the last day: "Claude needs you", "Claude
+  // working" or "Claude · 3h ago", for the most urgent of its sessions (×N for
+  // several). Hovering or clicking it opens a card of those sessions: what each
+  // is doing or last said, and, on a click, its whole last reply and what it
+  // made. Open, the quick requests and "+ New session" go through ado-companion
+  // and Hammerspoon as in Feature 10.
+  // Needs ado-companion (GET /pr-sessions/recent, which says what counts as a
+  // session on a PR); without it nothing shows and, unless it has answered in
+  // this browser before, it isn't asked again until a reload.
+  // ============================================================
+  function createPrListClaudeSessions() {
+    const CHIP = "ado-cc-chip"
+    const CARD = "ado-cc-card"
+    const REFRESH_MS = 30000
+    const SHOW_DELAY_MS = 250
+    const HIDE_DELAY_MS = 200
+    const PROMPT_ICON = `<svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 4.5l3.5 3.5L3 11.5"/><path class="${CHIP}-cursor" d="M8.5 12h4.5"/></svg>`
+    const STATE_LABEL = { blocked: "Needs you", working: "Working", done: "Done", failed: "Failed" }
+
+    let sessionsByPr = {} // PR id → sessions, most urgent first
+    let checkedAt = 0
+    let askedKey = ""
+    let askedAt = 0
+    let loading = false
+    let gaveUp = false
+    let processScheduled = false
+    let card = null
+    let cardChip = null
+    let pinned = false
+    let showTimer = 0
+    let hideTimer = 0
+    const expanded = new Set() // session ids whose last reply is open
+
+    const STYLES = `
+      .${CHIP} {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        height: 18px;
+        margin-left: 6px;
+        padding: 0 8px 0 6px;
+        border-radius: 10px;
+        font: inherit;
+        font-size: 11px;
+        font-weight: 600;
+        line-height: 16px;
+        white-space: nowrap;
+        cursor: pointer;
+        vertical-align: middle;
+        flex-shrink: 0;
+      }
+      .${CHIP}-working { color: #fff; background: #0078d4; border: 1px solid #0078d4; }
+      .${CHIP}-blocked { color: #6b2e00; background: #fff4e5; border: 1px solid #d87b00; }
+      .${CHIP}-recent {
+        color: var(--text-secondary-color, #555);
+        background: transparent;
+        border: 1px dashed #8a8a8a;
+        font-weight: 400;
+      }
+      @keyframes ado-cc-blink { 0%, 100% { opacity: 1; } 50% { opacity: 0.3; } }
+      .${CHIP}-working .${CHIP}-cursor { animation: ado-cc-blink 1.4s ease-in-out infinite; }
+      @media (prefers-reduced-motion: reduce) { .${CHIP}-working .${CHIP}-cursor { animation: none; } }
+      .${CARD} {
+        position: fixed;
+        z-index: 100000;
+        width: 460px;
+        max-height: calc(100vh - 24px);
+        overflow: auto;
+        box-sizing: border-box;
+        display: flex;
+        flex-direction: column;
+        background: var(--callout-background-color, #fff);
+        color: var(--text-primary-color, rgba(0, 0, 0, 0.9));
+        border-radius: 6px;
+        box-shadow: 0 6.4px 14.4px rgba(0, 0, 0, 0.13), 0 1.2px 3.6px rgba(0, 0, 0, 0.11);
+        font-size: 13px;
+      }
+      .${CARD}[hidden], .${CARD} [hidden] { display: none; }
+      body:has(.${CARD}:not([hidden])) .bolt-tooltip-portal { display: none; }
+      .${CARD}-head { display: flex; align-items: baseline; gap: 8px; padding: 12px 16px 8px; }
+      .${CARD}-head strong { font-size: 14px; }
+      .${CARD}-muted { font-size: 12px; color: var(--text-secondary-color, rgba(0, 0, 0, 0.6)); }
+      .${CARD}-session { border-top: 1px solid var(--palette-black-alpha-8, rgba(0, 0, 0, 0.08)); }
+      .${CARD}-row { display: flex; align-items: flex-start; gap: 10px; padding: 10px 16px; }
+      .${CARD}-dot {
+        width: 10px;
+        height: 10px;
+        margin-top: 4px;
+        border-radius: 50%;
+        box-sizing: border-box;
+        flex-shrink: 0;
+        border: 1px dashed #8a8a8a;
+      }
+      .${CARD}-dot-working { background: #0078d4; border: 1px solid #0078d4; }
+      .${CARD}-dot-blocked { background: #d87b00; border: 1px solid #d87b00; }
+      .${CARD}-dot-failed { background: #a4262c; border: 1px solid #a4262c; }
+      .${CARD}-toggle {
+        flex: 1;
+        min-width: 0;
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+        font: inherit;
+        color: inherit;
+        text-align: left;
+        background: none;
+        border: 0;
+        padding: 0;
+        cursor: pointer;
+      }
+      .${CARD}-line { display: flex; align-items: baseline; gap: 8px; width: 100%; }
+      .${CARD}-title { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      .${CARD}-when { margin-left: auto; font-size: 11px; white-space: nowrap; color: var(--text-secondary-color, rgba(0, 0, 0, 0.6)); }
+      .${CARD}-state { font-size: 12px; font-weight: 600; }
+      .${CARD}-state-working { color: #005a9e; }
+      .${CARD}-state-blocked { color: #8a3b00; }
+      .${CARD}-state-failed { color: #a4262c; }
+      .${CARD}-detail { font-size: 12px; line-height: 1.4; }
+      .${CARD}-btn {
+        font: inherit;
+        font-size: 12px;
+        font-weight: 600;
+        padding: 4px 10px;
+        border-radius: 2px;
+        border: 0;
+        background: var(--palette-black-alpha-6, rgba(0, 0, 0, 0.06));
+        color: inherit;
+        cursor: pointer;
+        flex-shrink: 0;
+      }
+      .${CARD}-more { margin: 0 16px 12px 36px; display: flex; flex-direction: column; gap: 8px; }
+      .${CARD}-reply {
+        font-size: 12.5px;
+        line-height: 1.5;
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+        max-height: 200px;
+        overflow: auto;
+        padding: 8px 10px;
+        border-radius: 4px;
+        background: var(--palette-black-alpha-4, rgba(0, 0, 0, 0.03));
+        border: 1px solid var(--palette-black-alpha-8, rgba(0, 0, 0, 0.08));
+      }
+      .${CARD}-links { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+      .${CARD}-links a {
+        font-size: 12px;
+        padding: 1px 8px;
+        border-radius: 10px;
+        border: 1px solid #c7e0f4;
+        text-decoration: none;
+      }
+      .${CARD}-actions {
+        border-top: 1px solid var(--palette-black-alpha-8, rgba(0, 0, 0, 0.08));
+        padding: 10px 16px;
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+      }
+      .${CARD}-chips { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+      .${CARD}-chip {
+        font: inherit;
+        font-size: 12px;
+        padding: 3px 10px;
+        border-radius: 12px;
+        border: 1px solid var(--palette-black-alpha-20, #c8c6c4);
+        background: transparent;
+        color: inherit;
+        cursor: pointer;
+      }
+      .${CARD}-chip:disabled { opacity: 0.5; cursor: default; }
+      .${CARD}-new { border-style: dashed; border-color: #0078d4; color: #005a9e; }
+      .${CARD}-composer { display: flex; gap: 6px; }
+      .${CARD}-composer input { flex: 1; min-width: 0; font: inherit; font-size: 12px; padding: 4px 8px; }
+      .${CARD}-foot {
+        border-top: 1px solid var(--palette-black-alpha-8, rgba(0, 0, 0, 0.08));
+        padding: 6px 16px 8px;
+        font-size: 11px;
+        color: var(--text-secondary-color, rgba(0, 0, 0, 0.6));
+      }
+    `
+
+    function h(tag, attrs, ...kids) {
+      const node = document.createElement(tag)
+      for (const [k, v] of Object.entries(attrs || {})) {
+        if (v == null || v === false) continue
+        if (k === "class") node.className = v
+        else if (k.startsWith("on")) node.addEventListener(k.slice(2), v)
+        else node.setAttribute(k, v === true ? "" : String(v))
+      }
+      for (const kid of kids.flat()) if (kid != null && kid !== false) node.append(kid.nodeType ? kid : document.createTextNode(String(kid)))
+      return node
+    }
+
+    // PR id → [{ row, repo }]; a PR can sit in more than one group.
+    function prRows() {
+      const rows = new Map()
+      for (const row of document.querySelectorAll('.repos-pr-list a[role="row"][href*="/pullrequest/"]')) {
+        const m = /\/_git\/([^/?#]+)\/pullrequest\/(\d+)/.exec(row.getAttribute("href") || "")
+        if (!m) continue
+        if (!rows.has(m[2])) rows.set(m[2], [])
+        rows.get(m[2]).push({ row, repo: decodeURIComponent(m[1]) })
+      }
+      return rows
+    }
+
+    // The row's title line: the PR title, then its status pills.
+    const titleLine = (row) => row.querySelector(".bolt-table-two-line-cell-item")
+    const rowTitle = (row) => titleLine(row)?.querySelector(".body-l")?.textContent.trim() || ""
+
+    // After the title line's last status pill, else after the title.
+    function chipAnchor(row) {
+      const line = titleLine(row)
+      if (!line) return null
+      const pills = line.querySelectorAll('[class*="repos-pr-list-"][class*="-pill"]')
+      return pills.length ? pills[pills.length - 1] : line.querySelector(".body-l")
+    }
+
+    function summary(sessions) {
+      const top = sessions[0]
+      const state = top.state === "blocked" || top.state === "working" ? top.state : "recent"
+      const newest = Math.max(...sessions.map((s) => s.at))
+      const times = sessions.length > 1 ? ` ×${sessions.length}` : ""
+      const label = state === "blocked" ? `Claude needs you${times}`
+        : state === "working" ? `Claude working${times}`
+        : `Claude${times} · ${timeAgo(new Date(newest).toISOString())}`
+      return { state, label }
+    }
+
+    function decorate() {
+      for (const [pr, entries] of prRows()) {
+        const sessions = sessionsByPr[pr]
+        for (const { row, repo } of entries) {
+          const chip = row.querySelector(`.${CHIP}`)
+          if (!sessions?.length) {
+            chip?.remove()
+            continue
+          }
+          const { state, label } = summary(sessions)
+          const sig = `${state}|${label}`
+          const anchor = chipAnchor(row)
+          if (chip && chip.dataset.sig === sig && chip.previousElementSibling === anchor) continue
+          chip?.remove()
+          if (!anchor) continue
+          const fresh = h("button", { type: "button", class: `${CHIP} ${CHIP}-${state}`, "aria-haspopup": "dialog",
+            "aria-label": `${label}: show the Claude sessions on this PR` })
+          fresh.innerHTML = PROMPT_ICON
+          fresh.append(h("span", null, label))
+          fresh.dataset.sig = sig
+          fresh.dataset.pr = pr
+          fresh.dataset.repo = repo
+          anchor.after(fresh)
+        }
+      }
+    }
+
+    // The row is a link; keep the chip's clicks from following it.
+    function onChipEvent(e) {
+      const chip = e.target.closest?.(`.${CHIP}`)
+      if (!chip) return
+      if (e.type === "mouseover") return scheduleShow(chip)
+      if (e.type === "mouseout") return chip.contains(e.relatedTarget) || scheduleHide()
+      e.stopPropagation()
+      if (e.type === "mousedown") return
+      e.preventDefault()
+      if (card && !card.hidden && cardChip === chip && pinned) return hideCard()
+      showCard(chip, true)
+    }
+
+    function scheduleShow(chip) {
+      clearTimeout(hideTimer)
+      clearTimeout(showTimer)
+      if (card && !card.hidden && cardChip === chip) return
+      showTimer = setTimeout(() => showCard(chip, false), SHOW_DELAY_MS)
+    }
+    function scheduleHide() {
+      clearTimeout(showTimer)
+      if (pinned) return
+      clearTimeout(hideTimer)
+      hideTimer = setTimeout(hideCard, HIDE_DELAY_MS)
+    }
+    function hideCard() {
+      clearTimeout(showTimer)
+      pinned = false
+      cardChip = null
+      if (card) card.hidden = true
+    }
+
+    function getCard() {
+      if (card) return card
+      card = h("div", { class: CARD, role: "dialog", hidden: true })
+      card.addEventListener("mouseenter", () => clearTimeout(hideTimer))
+      card.addEventListener("mouseleave", scheduleHide)
+      // Typing or clicking in it keeps it open.
+      card.addEventListener("focusin", () => (pinned = true))
+      card.addEventListener("click", () => (pinned = true))
+      document.body.append(card)
+      document.addEventListener("scroll", (e) => card.contains(e.target) || hideCard(), true)
+      document.addEventListener("keydown", (e) => {
+        if (e.key === "Escape" && !card.hidden) {
+          const chip = cardChip
+          hideCard()
+          chip?.focus()
+        }
+      })
+      document.addEventListener("mousedown", (e) => {
+        if (!card.hidden && !card.contains(e.target) && !e.target.closest?.(`.${CHIP}`)) hideCard()
+      })
+      return card
+    }
+
+    function showCard(chip, pin) {
+      const sessions = sessionsByPr[chip.dataset.pr]
+      if (!sessions?.length) return
+      getCard()
+      cardChip = chip
+      pinned = pinned || pin
+      render(chip.dataset.pr, chip.dataset.repo, sessions)
+      card.hidden = false
+      place(chip)
+    }
+
+    // Under the chip, else above it; inside the window.
+    function place(chip) {
+      const r = chip.getBoundingClientRect()
+      const c = card.getBoundingClientRect()
+      const left = Math.max(8, Math.min(r.left, window.innerWidth - c.width - 8))
+      const below = r.bottom + 6
+      const top = below + c.height <= window.innerHeight - 8 ? below : Math.max(8, r.top - 6 - c.height)
+      card.style.left = `${left}px`
+      card.style.top = `${top}px`
+    }
+
+    function render(pr, repo, sessions) {
+      const label = `PR !${pr} (${repo})`
+      const target = sessions.find((s) => s.state === "blocked") || sessions.find((s) => s.state === "working") || sessions[0]
+      const status = h("span", { class: `${CARD}-muted`, role: "status" })
+      const send = async (session, prompt, button) => {
+        if (button) button.disabled = true
+        status.textContent = prompt ? "Sending…" : "Opening…"
+        try {
+          await localService("POST", "/pr-sessions/send", { id: session.id, prompt }, 15000)
+          status.textContent = prompt ? "Sent. It opens in your agents view." : "Opening in your agents view."
+        } catch (e) {
+          status.textContent = `Couldn't: ${e.message}`
+        } finally {
+          if (button) button.disabled = false
+        }
+      }
+      const item = (s) => {
+        const isOpen = expanded.has(s.id)
+        const what = s.detail || (s.reply ? s.reply.split("\n").find((l) => l.trim()) : "") || ""
+        const more = isOpen && h("div", { class: `${CARD}-more` },
+          h("div", { class: `${CARD}-muted` }, "Last reply"),
+          h("div", { class: `${CARD}-reply`, tabindex: "0" }, s.reply || "No reply yet."),
+          s.links.length > 0 && h("div", { class: `${CARD}-links` }, h("span", { class: `${CARD}-muted` }, "Made"),
+            s.links.map((l) => h("a", { href: l.href, target: "_blank", rel: "noopener noreferrer" }, l.title))),
+          h("div", { class: `${CARD}-muted` },
+            [s.tokens != null && `${Math.round(s.tokens / 1000)}k tokens`, s.kind === "background" ? "background session"
+              : s.kind === "interactive" ? "open in a terminal" : "terminal session"].filter(Boolean).join(" · ")))
+        return h("div", { class: `${CARD}-session` },
+          h("div", { class: `${CARD}-row` },
+            h("span", { class: `${CARD}-dot ${CARD}-dot-${s.state}`, "aria-hidden": "true" }),
+            h("button", { type: "button", class: `${CARD}-toggle`, "aria-expanded": String(isOpen), onclick: () => {
+              if (isOpen) expanded.delete(s.id)
+              else expanded.add(s.id)
+              render(pr, repo, sessions)
+              place(cardChip)
+            } },
+              h("span", { class: `${CARD}-line` },
+                h("span", { class: `${CARD}-title` }, s.title || "Untitled session"),
+                h("span", { class: `${CARD}-when` }, timeAgo(new Date(s.at).toISOString()))),
+              h("span", { class: `${CARD}-state ${CARD}-state-${s.state}` }, STATE_LABEL[s.state] || s.state),
+              what && h("span", { class: `${CARD}-detail` }, what)),
+            h("button", { type: "button", class: `${CARD}-btn`, title: "Open in your agents view",
+              onclick: (e) => send(s, "", e.currentTarget) }, "Open")),
+          more)
+      }
+      const input = h("input", { type: "text", maxlength: "2000", placeholder: "What should a new session do?",
+        "aria-label": `Request for a new session on ${label}` })
+      const start = async (ask, button) => {
+        if (!ask) return input.focus()
+        if (button) button.disabled = true
+        status.textContent = "Starting…"
+        try {
+          const row = cardChip?.closest('a[role="row"]')
+          const title = row ? rowTitle(row) : ""
+          await localService("POST", "/pr-sessions/start", { pr: Number(pr), repo, title, prompt: ask }, 20000)
+          status.textContent = "Started. It opens in your agents view."
+          input.value = ""
+          setTimeout(() => refresh(true), 12000)
+        } catch (e) {
+          status.textContent = `Couldn't: ${e.message}`
+        } finally {
+          if (button) button.disabled = false
+        }
+      }
+      input.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" && !e.isComposing) {
+          e.preventDefault()
+          start(input.value.trim())
+        }
+      })
+      const composer = h("div", { class: `${CARD}-chips`, hidden: true },
+        h("div", { class: `${CARD}-composer`, style: "flex-basis:100%" }, input,
+          h("button", { type: "button", class: `${CARD}-btn`, onclick: (e) => start(input.value.trim(), e.currentTarget) }, "Start")),
+        PR_SKILLS.map((skill) => h("button", { type: "button", class: `${CARD}-chip`, title: skill.title,
+          onclick: (e) => start(skill.label, e.currentTarget) }, skill.label)))
+      const newToggle = h("button", { type: "button", class: `${CARD}-chip ${CARD}-new`, "aria-expanded": "false", onclick: () => {
+        composer.hidden = !composer.hidden
+        newToggle.setAttribute("aria-expanded", String(!composer.hidden))
+        if (!composer.hidden) input.focus()
+      } }, "+ New session")
+      card.setAttribute("aria-label", `Claude sessions on PR !${pr}`)
+      card.replaceChildren(
+        h("div", { class: `${CARD}-head` }, h("strong", null, "Claude sessions"), h("span", { class: `${CARD}-muted` }, `!${pr} · on this Mac`)),
+        ...sessions.map(item),
+        h("div", { class: `${CARD}-actions` },
+          h("span", { class: `${CARD}-muted` }, `Send to ${target.title || "the newest session"}`),
+          h("div", { class: `${CARD}-chips` },
+            QUICK_REQUESTS.map((quick) => h("button", { type: "button", class: `${CARD}-chip`, title: quick.title,
+              onclick: (e) => send(target, quick.request(label), e.currentTarget) }, quick.label)),
+            newToggle),
+          composer,
+          status),
+        h("div", { class: `${CARD}-foot` }, `From ado-companion · checked ${timeAgo(new Date(checkedAt).toISOString())}`))
+    }
+
+    async function refresh(force) {
+      if (loading || gaveUp || document.hidden) return
+      const ids = [...prRows().keys()].sort()
+      if (!ids.length) return
+      const key = ids.join(",")
+      if (!force && key === askedKey && Date.now() - askedAt < REFRESH_MS) return
+      loading = true
+      askedKey = key
+      askedAt = Date.now()
+      try {
+        const answer = await localService("GET", `/pr-sessions/recent?prs=${ids.slice(0, 400).join(",")}`, null, 30000)
+        sessionsByPr = answer.prs || {}
+        checkedAt = Date.now()
+      } catch (e) {
+        // Teammates without ado-companion: one try per page load.
+        if (e.unreachable && !companionSeen()) gaveUp = true
+      } finally {
+        loading = false
+      }
+      decorate()
+    }
+
+    function scheduleProcess() {
+      if (processScheduled) return
+      processScheduled = true
+      requestAnimationFrame(() => {
+        processScheduled = false
+        decorate()
+        refresh(false)
+      })
+    }
+
+    return {
+      name: "PR List Claude Sessions",
+      match: (url) => new URL(url).pathname.endsWith("/_pulls"),
+      init() {
+        injectStyle(STYLES)
+        for (const type of ["click", "mousedown", "mouseover", "mouseout", "keydown"]) {
+          document.addEventListener(type, (e) => {
+            if (type === "keydown" && e.key !== "Enter" && e.key !== " ") return
+            onChipEvent(e)
+          }, true)
+        }
+        // Mutations alone stop once the page settles.
+        setInterval(() => location.pathname.endsWith("/_pulls") && refresh(false), REFRESH_MS)
+        document.addEventListener("visibilitychange", () => location.pathname.endsWith("/_pulls") && refresh(false))
+      },
+      process: scheduleProcess,
+    }
+  }
+
+  // ============================================================
   // Controller
   // ============================================================
   const FEATURES = [
@@ -4445,6 +4928,7 @@
     createPrClaudeSessions(),
     createSendThreadToClaude(),
     createReviewClock(),
+    createPrListClaudeSessions(),
   ]
 
   function runFeature(f) {

@@ -1,7 +1,7 @@
 # Local side of the ADO Toolbox (macOS)
 
 Optional. These run on your Mac and power the Toolbox features that need it:
-local Claude sessions on a PR, the review clock's idle detection and log, the
+local Claude sessions on a PR and their chips on the PR list, the review clock's idle detection and log, the
 focus timer, and `/pr/<id>` links.
 
 | File | What it is |
