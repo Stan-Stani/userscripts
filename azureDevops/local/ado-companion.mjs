@@ -9,6 +9,8 @@
  *   org, project    the Azure DevOps organization and project /pr/<id> resolves in
  *   fallbackRepo    the repo /pr/<id> opens when the id can't be resolved
  *   patEnvFile      a file with an AZDO_PAT=… line (used when AZDO_PAT isn't set)
+ *   mergeSound      true, or a sound file's path: play it when a PR of yours merges
+ *                   (merge-sound.mjs); off by default
  * pr-review-sync reads judgmentLogUrl and claudeConfigDir from the same file.
  *
  * /pr/<id>: ADO PR ids are unique per project, but every *web* URL is repo-scoped and
@@ -68,6 +70,7 @@ import { homedir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { promisify } from 'node:util'
 import { grepPattern, isVsCodeTranscript, recentSessions } from './recent-sessions.mjs'
+import { startMergeSound } from './merge-sound.mjs'
 import { prFolder, recentSessionFolders, transcriptCwd } from './vscode-folder.mjs'
 import { act as focusAct, advance as focusAdvance, applyIdle, initial as focusInitial, today as focusTotals, view as focusView } from './focus.mjs'
 
@@ -813,4 +816,5 @@ createServer(async (req, res) => {
   res.end()
 }).listen(PORT, '127.0.0.1', () => {
   process.stdout.write(`ado-companion listening on http://127.0.0.1:${PORT}\n`)
+  startMergeSound({ setting: config.mergeSound, org: ORG, project: PROJECT, getAuthHeader })
 })

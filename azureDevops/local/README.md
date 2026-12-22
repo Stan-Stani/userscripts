@@ -10,6 +10,7 @@ focus timer, and `/pr/<id>` links.
 | `ccpr.lua` | Hammerspoon module: opens Claude sessions in your `claude agents` view and types requests into them |
 | `focus.lua` | Hammerspoon module: the focus timer in the menu bar |
 | `focus.mjs` | The focus timer's rules, used by `ado-companion.mjs` (tests: `node --test focus.test.mjs`) |
+| `merge-sound.mjs`, `kaching.m4a` | Plays a cash register when one of your PRs merges (tests: `node --test merge-sound.test.mjs`) |
 | `recent-sessions.mjs` | Which PRs your Claude sessions worked on in the last day, for the PR list (tests: `node --test recent-sessions.test.mjs`) |
 | `vscode-folder.mjs` | Which folder a new VS Code session on a PR opens in: the PR branch's worktree, else your latest checkout of the repo (tests: `node --test vscode-folder.test.mjs`) |
 | `pr-review-sync` | Copies logged review time into a Judgment Log artifact (Stan's; optional) |
@@ -35,6 +36,8 @@ Then:
    - `org`, `project`: where `/pr/<id>` looks PRs up
    - `fallbackRepo`: the repo to open when a PR can't be found
    - `patEnvFile`: a file with an `AZDO_PAT=…` line (otherwise `AZDO_PAT` or `az login`)
+   - `mergeSound`: `true` for a ka-ching when one of your PRs merges, or the path of
+     your own sound file (off by default; checks every 30 seconds)
    - `judgmentLogUrl`, `claudeConfigDir`: only for `pr-review-sync`
 2. Add `require("ccpr").setup{}` to `~/.hammerspoon/init.lua` and reload. Its
    settings are at the top of `ccpr.lua`. For the focus timer, add
