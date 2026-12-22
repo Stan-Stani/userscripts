@@ -5,6 +5,7 @@
 import { execFile } from 'node:child_process'
 import { homedir } from 'node:os'
 import { fileURLToPath } from 'node:url'
+import { promisify } from 'node:util'
 
 export const DEFAULT_SOUND = fileURLToPath(new URL('./kaching.m4a', import.meta.url))
 const POLL_MS = 30_000
@@ -14,10 +15,26 @@ const OVERLAP_MS = 5 * 60_000
 // `az` tokens last about an hour, and fetching one blocks the service briefly.
 const AUTH_TTL_MS = 30 * 60_000
 
-/** "mergeSound": true → the built-in sound, a path → that file, anything else → off. */
-export const soundFile = (setting) => {
-  if (setting === true) return DEFAULT_SOUND
-  return typeof setting === 'string' && setting ? setting.replace(/^~(?=\/|$)/, homedir()) : null
+/**
+ * The files "mergeSound" names, in playing order: true is the built-in sound, a
+ * string is a path, and a list mixes them. Anything else is skipped; none is off.
+ */
+export const soundFiles = (setting) =>
+  (Array.isArray(setting) ? setting : [setting])
+    .map((s) => (s === true ? DEFAULT_SOUND : typeof s === 'string' ? s.replace(/^~(?=\/|$)/, homedir()) : ''))
+    .filter(Boolean)
+
+const afplay = (file) => promisify(execFile)('/usr/bin/afplay', [file])
+
+/** Plays the files one after another. One that won't play doesn't stop the rest. */
+export const playInOrder = async (files, play = afplay) => {
+  for (const file of files) {
+    try {
+      await play(file)
+    } catch (e) {
+      process.stderr.write(`merge sound: ${e.message}\n`)
+    }
+  }
 }
 
 /**
@@ -40,8 +57,8 @@ export const mergeWatcher = (list, now = Date.now) => {
 }
 
 export const startMergeSound = ({ setting, org, project, getAuthHeader }) => {
-  const file = soundFile(setting)
-  if (!file || !org || !project) return
+  const files = soundFiles(setting)
+  if (!files.length || !org || !project) return
 
   let auth = { header: null, at: 0 }
   const get = async (url) => {
@@ -81,7 +98,7 @@ export const startMergeSound = ({ setting, org, project, getAuthHeader }) => {
       lastError = ''
       if (!merged.length) return
       process.stdout.write(`merged: ${merged.map((pr) => `!${pr.pullRequestId}`).join(', ')}\n`)
-      execFile('/usr/bin/afplay', [file], (e) => e && process.stderr.write(`merge sound: ${e.message}\n`))
+      await playInOrder(files)
     } catch (e) {
       // Once per outage, not every 30 s while offline.
       if (e.message !== lastError) process.stderr.write(`merge sound: ${e.message}\n`)

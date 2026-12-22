@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { existsSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { test } from 'node:test'
-import { DEFAULT_SOUND, mergeWatcher, soundFile } from './merge-sound.mjs'
+import { DEFAULT_SOUND, mergeWatcher, playInOrder, soundFiles } from './merge-sound.mjs'
 
 const pr = (pullRequestId) => ({ pullRequestId })
 
@@ -46,9 +46,21 @@ test('a failed first check still leaves the next one silent', async () => {
   assert.deepEqual(await check(), [])
 })
 
-test('mergeSound setting: off by default, true, or a path', () => {
-  for (const off of [undefined, false, '', 1]) assert.equal(soundFile(off), null)
-  assert.equal(soundFile(true), DEFAULT_SOUND)
-  assert.equal(soundFile('~/x.mp3'), `${homedir()}/x.mp3`)
+test('sounds play one at a time, in order, past one that fails', async () => {
+  const log = []
+  await playInOrder(['a', 'bad', 'b'], async (file) => {
+    log.push(`${file} starts`)
+    await new Promise((r) => setTimeout(r, 5))
+    if (file === 'bad') throw new Error('test: unplayable file')
+    log.push(`${file} ends`)
+  })
+  assert.deepEqual(log, ['a starts', 'a ends', 'bad starts', 'b starts', 'b ends'])
+})
+
+test('mergeSound setting: off by default, true, a path, or a list', () => {
+  for (const off of [undefined, false, '', 1, []]) assert.deepEqual(soundFiles(off), [])
+  assert.deepEqual(soundFiles(true), [DEFAULT_SOUND])
+  assert.deepEqual(soundFiles('~/x.mp3'), [`${homedir()}/x.mp3`])
+  assert.deepEqual(soundFiles(['~/x.mp3', true]), [`${homedir()}/x.mp3`, DEFAULT_SOUND])
   assert.ok(existsSync(DEFAULT_SOUND))
 })

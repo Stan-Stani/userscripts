@@ -9,7 +9,7 @@
  *   org, project    the Azure DevOps organization and project /pr/<id> resolves in
  *   fallbackRepo    the repo /pr/<id> opens when the id can't be resolved
  *   patEnvFile      a file with an AZDO_PAT=… line (used when AZDO_PAT isn't set)
- *   mergeSound      true, or a sound file's path: play it when a PR of yours merges
+ *   mergeSound      true, a sound file's path, or a list of them to play in order when a PR of yours merges
  *                   (merge-sound.mjs); off by default
  * pr-review-sync reads judgmentLogUrl and claudeConfigDir from the same file.
  *
