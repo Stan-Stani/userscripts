@@ -38,6 +38,8 @@ Then:
    - `patEnvFile`: a file with an `AZDO_PAT=…` line (otherwise `AZDO_PAT` or `az login`)
    - `mergeSound`: `true` for a ka-ching when one of your PRs merges, or the path of
      your own sound file (off by default; checks every 30 seconds)
+     The built-in one is an antique register, cut and made louder from
+     [Cha Ching.wav](https://freesound.org/s/351304/) (CC0)
    - `judgmentLogUrl`, `claudeConfigDir`: only for `pr-review-sync`
 2. Add `require("ccpr").setup{}` to `~/.hammerspoon/init.lua` and reload. Its
    settings are at the top of `ccpr.lua`. For the focus timer, add
