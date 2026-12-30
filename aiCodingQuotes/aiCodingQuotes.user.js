@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Save AI coding quote
 // @namespace    https://www.seldoncortex.com/quotes
-// @version      0.3.0
+// @version      0.4.0
 // @description  Tap the ❝ button on a Reddit, YouTube or Hacker News comment, or on a Reddit or Hacker News post (or select text anywhere and press Alt+Shift+Q) to file it, with its source and ancestors, into the ai-coding-quotes repo.
 // @match        *://*/*
 // @noframes
@@ -10,12 +10,16 @@
 // @grant        GM_setValue
 // @grant        GM_registerMenuCommand
 // @connect      www.seldoncortex.com
+// @connect      i.redd.it
 // @updateURL    https://raw.githubusercontent.com/Stan-Stani/userscripts/main/aiCodingQuotes/aiCodingQuotes.user.js
 // @downloadURL  https://raw.githubusercontent.com/Stan-Stani/userscripts/main/aiCodingQuotes/aiCodingQuotes.user.js
 // ==/UserScript==
 'use strict';
 
 const ENDPOINT = 'https://www.seldoncortex.com/quotes/api/quotes';
+// The endpoint takes 12 MB of JSON and 20 images; base64 adds a third.
+const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
+const MAX_IMAGES = 20;
 // A Hacker News comment's author link. On a comment's own page (item?id=<comment>) HN
 // drops the hnuser class from it, so match the user link too.
 const HN_USER = '.hnuser, .comhead a[href^="user?id="]';
@@ -67,13 +71,24 @@ async function extractQuote(target) {
       subreddit: (post.getAttribute('subreddit-prefixed-name') || '').replace(/^r\//, ''),
       text: postText || undefined,
     };
+    // The post's own images at full size: previews and gallery pages all map to i.redd.it/<id>.<ext>.
+    const images = [...new Set([
+      post.getAttribute('content-href'),
+      ...[...post.querySelectorAll('[slot="post-media-container"] img, [slot="text-body"] img')].map((i) => i.getAttribute('src') || i.getAttribute('data-lazy-src')),
+      ...[...post.querySelectorAll('[slot="text-body"] a')].map((a) => a.getAttribute('href')),
+    ].map((href) => {
+      let u;
+      try { u = new URL(href || '', location.href); } catch { return null; }
+      const file = /([a-z0-9]+\.(?:png|jpe?g|gif|webp))$/i.exec(u.pathname);
+      return file && /(^|\.)(preview|i)\.redd\.it$/.test(u.hostname) ? `https://i.redd.it/${file[1]}` : null;
+    }).filter(Boolean))];
     const leaf = node.closest('shreddit-comment');
     if (!leaf) {
       // Selection is in the post itself: save the post as the quote.
       show(post);
       const href = post.getAttribute('content-href');
       const link = href && abs(href) !== source.url ? abs(href) : null;
-      return { source, comments: [{ id: postId, author: source.author, created: post.getAttribute('created-timestamp'), score: num(post.getAttribute('score')), parent_id: null, url: source.url, text: postQuote(source.title, postText, link), saved: true, selection }] };
+      return { source, images, comments: [{ id: postId, author: source.author, created: post.getAttribute('created-timestamp'), score: num(post.getAttribute('score')), parent_id: null, url: source.url, text: postQuote(source.title, postText, link), saved: true, selection }] };
     }
     const chain = [];
     for (let c = leaf; c; c = c.parentElement && c.parentElement.closest('shreddit-comment')) chain.unshift(c);
@@ -90,7 +105,7 @@ async function extractQuote(target) {
       };
     });
     show(chain[0]);
-    return { source, comments };
+    return { source, images, comments };
   }
 
   // ---------- YouTube ----------
@@ -213,6 +228,36 @@ function setKey() {
   if (key != null && key.trim()) { GM_setValue('token', key.trim()); toast('Key saved', true); }
 }
 
+// Resolves to { data: <data URL>, size }, or null if the image can't be fetched.
+const fetchImage = (url) => new Promise((resolve) => {
+  GM_xmlhttpRequest({
+    method: 'GET', url, responseType: 'blob', timeout: 30000, headers: { accept: 'image/*' },
+    onload: (r) => {
+      if (r.status !== 200 || !r.response) return resolve(null);
+      const reader = new FileReader();
+      reader.onload = () => resolve({ data: reader.result, size: r.response.size });
+      reader.onerror = () => resolve(null);
+      reader.readAsDataURL(r.response);
+    },
+    onerror: () => resolve(null),
+    ontimeout: () => resolve(null),
+  });
+});
+
+// Swaps image URLs for their contents. Returns how many didn't fit or couldn't be fetched; the quote is saved regardless.
+async function loadImages(payload) {
+  const urls = payload.images || [];
+  payload.images = [];
+  let room = MAX_IMAGE_BYTES;
+  for (const url of urls.slice(0, MAX_IMAGES)) {
+    const img = await fetchImage(url);
+    if (!img || img.size > room) continue;
+    room -= img.size;
+    payload.images.push(img.data);
+  }
+  return urls.length - payload.images.length;
+}
+
 async function saveQuote(target) {
   const token = GM_getValue('token', '');
   if (!token) { setKey(); if (!GM_getValue('token', '')) return; }
@@ -220,6 +265,8 @@ async function saveQuote(target) {
   try { payload = await extractQuote(target); } catch (e) { payload = { error: e.message }; }
   if (!payload || payload.error) return toast(`Not saved: ${payload?.error || 'could not read the selection'}`, false);
   toast('Saving quote…');
+  const missed = await loadImages(payload);
+  const missedNote = missed ? `, but ${missed} image${missed > 1 ? 's' : ''} not saved (too big or unavailable)` : '';
   GM_xmlhttpRequest({
     method: 'POST', url: ENDPOINT, timeout: 30000,
     headers: { 'content-type': 'application/json', authorization: `Bearer ${GM_getValue('token', '')}` },
@@ -228,7 +275,7 @@ async function saveQuote(target) {
       let body = {};
       try { body = JSON.parse(r.responseText); } catch {}
       const who = payload.comments.filter((c) => c.saved).map((c) => c.author).join(', ');
-      if (r.status === 200) toast(body.commit ? `Saved ${who} (${body.commit})` : `Already saved: ${who}`, true);
+      if (r.status === 200) toast((body.commit ? `Saved ${who} (${body.commit})${body.images ? ` with ${body.images} image${body.images > 1 ? 's' : ''}` : ''}` : `Already saved: ${who}`) + missedNote, !missed);
       else toast(`Save failed: ${body.error || 'HTTP ' + r.status}`, false);
     },
     onerror: () => toast('Save failed: network error', false),
