@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Save AI coding quote
 // @namespace    https://www.seldoncortex.com/quotes
-// @version      0.2.6
-// @description  Tap the ❝ button on a Reddit, YouTube or Hacker News comment (or select text anywhere and press Alt+Shift+Q) to file it, with its source and ancestors, into the ai-coding-quotes repo.
+// @version      0.3.0
+// @description  Tap the ❝ button on a Reddit, YouTube or Hacker News comment, or on a Reddit or Hacker News post (or select text anywhere and press Alt+Shift+Q) to file it, with its source and ancestors, into the ai-coding-quotes repo.
 // @match        *://*/*
 // @noframes
 // @grant        GM_xmlhttpRequest
@@ -20,7 +20,7 @@ const ENDPOINT = 'https://www.seldoncortex.com/quotes/api/quotes';
 // drops the hnuser class from it, so match the user link too.
 const HN_USER = '.hnuser, .comhead a[href^="user?id="]';
 
-// target: an element inside the comment to save (the ❝ button). Without it, the current text selection is used.
+// target: an element inside the comment or post to save (the ❝ button). Without it, the current text selection is used.
 async function extractQuote(target) {
   let selection = '';
   let node = target || null;
@@ -45,6 +45,8 @@ async function extractQuote(target) {
   const hash = async (s) => [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s)))]
     .slice(0, 8).map((b) => b.toString(16).padStart(2, '0')).join('');
   const show = () => {};
+  // A saved post's text: title, body, then what it links to (image, video or article), so nothing depends on the source entry.
+  const postQuote = (...parts) => parts.filter(Boolean).join('\n\n');
 
   // ---------- Reddit (new "shreddit" UI) ----------
   if (/(^|\.)reddit\.com$/.test(host)) {
@@ -54,7 +56,7 @@ async function extractQuote(target) {
       if (t === 'UL' || t === 'OL') return [...n.children].map((li, i) => (t === 'OL' ? i + 1 + '. ' : '- ') + li.innerText.trim()).join('\n');
       return n.innerText.trim();
     };
-    const post = document.querySelector('shreddit-post');
+    const post = node.closest('shreddit-post') || document.querySelector('shreddit-post');
     if (!post) return { error: 'open the post or comment permalink page (old.reddit is not supported)' };
     const postId = (post.getAttribute('id') || '').replace(/^t3_/, '');
     const postBody = post.querySelector('[slot="text-body"]');
@@ -69,7 +71,9 @@ async function extractQuote(target) {
     if (!leaf) {
       // Selection is in the post itself: save the post as the quote.
       show(post);
-      return { source, comments: [{ id: postId, author: source.author, created: post.getAttribute('created-timestamp'), score: num(post.getAttribute('score')), parent_id: null, url: source.url, text: postText, saved: true, selection }] };
+      const href = post.getAttribute('content-href');
+      const link = href && abs(href) !== source.url ? abs(href) : null;
+      return { source, comments: [{ id: postId, author: source.author, created: post.getAttribute('created-timestamp'), score: num(post.getAttribute('score')), parent_id: null, url: source.url, text: postQuote(source.title, postText, link), saved: true, selection }] };
     }
     const chain = [];
     for (let c = leaf; c; c = c.parentElement && c.parentElement.closest('shreddit-comment')) chain.unshift(c);
@@ -134,7 +138,7 @@ async function extractQuote(target) {
   // ---------- Hacker News ----------
   if (host === 'news.ycombinator.com') {
     const row = node.closest('tr.athing');
-    if (!row) return { error: 'select text inside a Hacker News comment' };
+    if (!row) return { error: 'select text inside a Hacker News comment or story title' };
     const indentOf = (r) => Number(r.querySelector('td.ind')?.getAttribute('indent') || 0);
     const onStory = document.querySelector('.fatitem .onstory a');
     const storyId = onStory ? new URL(onStory.href).searchParams.get('id') : new URL(location.href).searchParams.get('id');
@@ -145,6 +149,16 @@ async function extractQuote(target) {
       author: onStory ? null : document.querySelector('.fatitem .subline .hnuser, .fatitem .subtext .hnuser, .fatitem .subline a[href^="user?id="]')?.innerText || null,
     };
     if (titleLink && !onStory && !titleLink.href.startsWith('https://news.ycombinator.com/')) source.link = titleLink.href;
+    if (row.matches('.fatitem *') && row.querySelector('.titleline')) {
+      // The story itself. Its author, date and score are in the row below the title.
+      const fat = row.closest('.fatitem');
+      const [day, secs] = (fat.querySelector('.age')?.getAttribute('title') || '').split(' ');
+      return { source, comments: [{
+        id: storyId, author: source.author || 'unknown', created: secs ? new Date(secs * 1000).toISOString().replace(/\.\d+Z$/, 'Z') : day || null,
+        score: num(fat.querySelector('.score')?.innerText.split(' ')[0]), parent_id: null, url: source.url,
+        text: postQuote(source.title, fat.querySelector('.toptext')?.innerText.trim(), source.link), saved: true, selection,
+      }] };
+    }
     const read = (r) => {
       const age = r.querySelector('.age')?.getAttribute('title') || '';
       const epoch = Number(age.split(' ')[1]);
@@ -228,14 +242,18 @@ document.addEventListener('keydown', (e) => {
   if (e.altKey && e.shiftKey && e.code === 'KeyQ') { e.preventDefault(); saveQuote(); }
 }, true);
 
-// ---------- One-tap ❝ buttons on comments ----------
-// Each site: which elements are comments, where the button goes, and how to name the author.
+// ---------- One-tap ❝ buttons on comments and posts ----------
+// Each site: which elements are comments (or posts, per isPost), where the button goes, and how to name the author.
 const SITES = {
   reddit: {
     test: /(^|\.)reddit\.com$/,
-    comments: 'shreddit-comment',
-    // the comment body's own container (light DOM, so the button renders)
-    slot: (c) => c.querySelector(`#${c.getAttribute('thingid')}-comment-rtjson-content`)?.parentElement,
+    comments: 'shreddit-comment, shreddit-post',
+    isPost: (c) => c.matches('shreddit-post'),
+    // Posts: beside the title, only on the post's own page (feeds cut the text short).
+    // Comments: the body's own container. Both are light DOM, so the button renders.
+    slot: (c) => (c.matches('shreddit-post')
+      ? location.pathname.includes(`/comments/${(c.id || '-').replace(/^t3_/, '')}`) && c.querySelector('[slot="title"]')
+      : c.querySelector(`#${c.getAttribute('thingid')}-comment-rtjson-content`)?.parentElement),
     author: (c) => c.getAttribute('author'),
   },
   youtube: {
@@ -247,8 +265,11 @@ const SITES = {
   hackernews: {
     test: /^news\.ycombinator\.com$/,
     comments: 'tr.athing',
-    slot: (c) => (c.querySelector('.commtext') ? c.querySelector('.comhead') : null),
-    author: (c) => c.querySelector(HN_USER)?.innerText,
+    isPost: (c) => !!c.querySelector('.titleline'),
+    // Stories get a button only on their own page, not in lists.
+    slot: (c) => (c.querySelector('.titleline') ? c.closest('.fatitem') && c.querySelector('.titleline')
+      : c.querySelector('.commtext') ? c.querySelector('.comhead') : null),
+    author: (c) => (c.querySelector('.titleline') ? c.closest('.fatitem').querySelector('.subline .hnuser, .subline a[href^="user?id="]') : c.querySelector(HN_USER))?.innerText,
   },
 };
 const site = Object.values(SITES).find((s) => s.test.test(location.hostname));
@@ -259,10 +280,11 @@ function addButtons() {
     const slot = site.slot(c);
     if (!slot) continue; // body not rendered yet (or a deleted comment); retried on the next change
     c.dataset.aiQuoteBtn = '1';
+    const what = site.isPost?.(c) ? 'post' : 'comment';
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.textContent = '❝';
-    btn.title = 'Save this comment to ai-coding-quotes';
+    btn.title = `Save this ${what} to ai-coding-quotes`;
     Object.assign(btn.style, {
       font: 'bold 14px/1 Georgia, serif', padding: '2px 6px', margin: '0 6px', cursor: 'pointer',
       border: '1px solid #8a6d00', borderRadius: '6px', background: '#ffd54f', color: '#1a1a1a', opacity: '0.8',
@@ -272,7 +294,7 @@ function addButtons() {
     btn.addEventListener('click', (e) => {
       e.preventDefault();
       e.stopPropagation();
-      if (confirm(`Save ${site.author(c) || 'this'}'s comment to ai-coding-quotes?`)) saveQuote(btn);
+      if (confirm(`Save ${site.author(c) || 'this'}'s ${what} to ai-coding-quotes?`)) saveQuote(btn);
     }, true);
     slot.append(btn);
   }
