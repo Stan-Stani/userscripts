@@ -94,6 +94,21 @@ Adds a **Filter PRs** menu to **My pull requests**. It can independently hide:
 Drafts are hidden by default. Filter choices are stored per Azure DevOps origin
 in `localStorage` and continue to apply as the dashboard updates.
 
+Its **Order** options are off by default: **Newest update first**, **Drafts last**
+and **Group linked PRs**.
+
+**Group linked PRs** puts the PRs of one change together, the backend PR indented
+under its frontend PR:
+
+- PRs link when they share a work item. One that is a Feature or an Epic, or is on
+  more than 4 open PRs, links nothing. Failing that, PRs in different repos link by
+  source branch name.
+- The frontend leads: a repo with "API", "backend" or "server" in its name goes
+  under one without. Between equals, the oldest PR leads.
+- A linked PR that isn't visible in the same section (a hidden draft, or one you
+  don't review) shows as a tag instead, like **with web !123 (draft)**. Click it to
+  open that PR.
+
 ---
 
 ## 5. Open PR in VS Code

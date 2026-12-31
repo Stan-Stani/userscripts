@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Azure DevOps Toolbox
 // @namespace    https://www.seldoncortex.com/
-// @version      2026-12-03.7
+// @version      2026-12-31.1
 // @description  All-in-one Azure DevOps helpers: PR dashboard filters and new-comment previews, file-path copy buttons, branch-name copy buttons, PR and work item keyboard shortcuts, open-PR-in-VS-Code, a work item modal on PR pages, a work-on-in-Claude launcher button, the Claude sessions behind a PR, a send-to-Claude-Code button on PR comment threads, and an opt-in PR review clock.
 // @author       Stan Stanislaus
 // @match        https://dev.azure.com/*
@@ -1478,6 +1478,9 @@
   // move drafts below the other PRs. ADO renders the rows with React, so they
   // are moved inside their table only when out of place, and put back in ADO's
   // own order (each row's data-row-index) when the options are turned off.
+  // "Group linked PRs" (also off by default) puts the PRs of one change together:
+  // the backend PR sits indented under its frontend PR. See findLinks for what
+  // links two PRs.
   // "Reload when I come back" (off by default) reloads the page when its tab is
   // shown again after RELOAD_AFTER_MS hidden, unless a menu is open or you're typing.
   // ============================================================
@@ -1488,6 +1491,11 @@
     const ORDERED_ATTR = "data-ado-pr-ordered"
     const DRAFT_PILL = ".repos-pr-list-draft-pill"
     const RELOAD_AFTER_MS = 2 * 60 * 1000
+    const LINKED_ATTR = "data-ado-pr-linked" // "lead", "child" or "last" (the last child)
+    const LINKED_TAG = "ado-pr-linked-tag"
+    const LINKS_KEY = "ado-pr-dashboard-links"
+    const LIST_TTL_MS = 2 * 60 * 1000
+    const ITEMS_TTL_MS = 15 * 60 * 1000
     let processScheduled = false
     let hiddenAt = document.hidden ? Date.now() : null
     const FILTERS = [
@@ -1498,6 +1506,7 @@
     const ORDERS = [
       { key: "byUpdate", label: "Newest update first" },
       { key: "draftsLast", label: "Drafts last" },
+      { key: "groupLinked", label: "Group linked PRs", title: "PRs sharing a work item or a branch name sit together, the backend under the frontend" },
     ]
     const DEFAULT_SETTINGS = {
       draft: true,
@@ -1505,6 +1514,7 @@
       conflicts: false,
       byUpdate: false,
       draftsLast: false,
+      groupLinked: false,
       reloadOnReturn: false,
     }
 
@@ -1546,6 +1556,50 @@
         font-weight: 600;
         opacity: 0.7;
       }
+
+      /* A linked PR under its lead: no avatar, and a line down from the lead's. */
+      [${LINKED_ATTR}="child"] > td, [${LINKED_ATTR}="last"] > td { border-top-color: transparent !important; }
+      [${LINKED_ATTR}="child"] > [aria-colindex="1"] .bolt-coin,
+      [${LINKED_ATTR}="last"] > [aria-colindex="1"] .bolt-coin { visibility: hidden; }
+      [${LINKED_ATTR}="child"] > [aria-colindex="2"] > .bolt-table-cell-content,
+      [${LINKED_ATTR}="last"] > [aria-colindex="2"] > .bolt-table-cell-content { padding-left: 28px; }
+      [${LINKED_ATTR}] > [aria-colindex="1"] { position: relative; overflow: visible; }
+      [${LINKED_ATTR}] > [aria-colindex="1"]::before,
+      [${LINKED_ATTR}="child"] > [aria-colindex="1"]::after {
+        content: "";
+        position: absolute;
+        left: 27px;
+        box-sizing: border-box;
+        border-left: 2px solid currentColor;
+        opacity: 0.3;
+        pointer-events: none;
+      }
+      [${LINKED_ATTR}="lead"] > [aria-colindex="1"]::before { top: calc(50% + 19px); bottom: -1px; }
+      [${LINKED_ATTR}="child"] > [aria-colindex="1"]::before,
+      [${LINKED_ATTR}="last"] > [aria-colindex="1"]::before {
+        top: -1px;
+        height: calc(50% + 1px);
+        width: 36px;
+        border-bottom: 2px solid currentColor;
+        border-bottom-left-radius: 7px;
+      }
+      [${LINKED_ATTR}="child"] > [aria-colindex="1"]::after { top: calc(50% - 8px); bottom: -1px; }
+      .${LINKED_TAG} {
+        flex-shrink: 0;
+        margin-left: 4px;
+        padding: 0 8px;
+        font: inherit;
+        font-size: 11px;
+        line-height: 17px;
+        color: inherit;
+        background: transparent;
+        border: 1px solid currentColor;
+        border-radius: 10px;
+        opacity: 0.7;
+        cursor: pointer;
+        white-space: nowrap;
+      }
+      .${LINKED_TAG}:hover, .${LINKED_TAG}:focus-visible { opacity: 1; text-decoration: underline; }
     `
 
     function getSettings() {
@@ -1598,23 +1652,241 @@
       return Date.parse(row.querySelector("time[datetime]")?.getAttribute("datetime")) || 0
     }
 
-    // Reorders each group's rows per the Order options, or back to ADO's order
+    // ---- Linked PRs ----
+
+    // Branch names unrelated PRs come from: sharing one proves nothing.
+    const SHARED_BRANCHES = new Set(["main", "master", "develop", "dev", "staging", "release"])
+    // A work item on more open PRs than this covers unrelated work, not one change.
+    const MAX_LINKED = 4
+    const UMBRELLA_TYPES = new Set(["Feature", "Epic"])
+
+    // Which of `prs` ([{ id, repo, branch, items }]) make up one change, as
+    // Map id → [{ id, why }]. PRs link when they share a work item (`types` says
+    // which are Features or Epics; those link nothing). Failing that, two PRs in
+    // different repos link by source branch, when each is its repo's only one on it.
+    function findLinks(prs, types) {
+      const links = new Map(prs.map((pr) => [pr.id, []]))
+      const add = (from, to, why) => {
+        const list = links.get(from.id)
+        if (!list.some((l) => l.id === to.id)) list.push({ id: to.id, why })
+      }
+      const repoOf = new Map(prs.map((pr) => [pr.id, pr.repo]))
+      const byItem = new Map()
+      for (const pr of prs) {
+        for (const item of new Set(pr.items)) {
+          if (!UMBRELLA_TYPES.has(types[item])) byItem.set(item, [...(byItem.get(item) || []), pr])
+        }
+      }
+      for (const [item, group] of [...byItem].sort((x, y) => x[0] - y[0])) {
+        if (group.length > MAX_LINKED) continue
+        for (const x of group) for (const y of group) if (x !== y) add(x, y, `work item #${item}`)
+      }
+      const byBranch = new Map()
+      for (const pr of prs) {
+        const branch = pr.branch.toLowerCase()
+        if (!SHARED_BRANCHES.has(branch)) byBranch.set(branch, [...(byBranch.get(branch) || []), pr])
+      }
+      const itemLinks = new Map([...links].map(([id, list]) => [id, list.map((l) => repoOf.get(l.id))]))
+      for (const group of byBranch.values()) {
+        const alone = group.filter((x) => group.filter((y) => y.repo === x.repo).length === 1)
+        for (const x of alone) {
+          for (const y of alone) {
+            if (x !== y && !itemLinks.get(x.id).includes(y.repo) && !itemLinks.get(y.id).includes(x.repo)) add(x, y, "the same branch")
+          }
+        }
+      }
+      return links
+    }
+
+    // The PR of a change that leads: a frontend before a backend (told by the repo's
+    // name), then the oldest.
+    const isBackend = (repo) => /api$|\bapi\b|backend|server/i.test(repo)
+    const leadFirst = (x, y) => isBackend(x.repo) - isBackend(y.repo) || x.id - y.id
+
+    let linkCache = null // project path → { at, prs, items: { PR id: { at, ids } }, types }
+    let linked = new Map() // PR id → { pr, url, links }, of every open PR
+    const linkTries = new Map() // project path → when its PRs were last asked for
+
+    function relink() {
+      linked = new Map()
+      for (const [base, { prs, items, types }] of Object.entries(linkCache)) {
+        const links = findLinks(prs.map((pr) => ({ ...pr, items: items[pr.id]?.ids || [] })), types)
+        for (const pr of prs) {
+          linked.set(pr.id, { pr, url: `${base}/_git/${encodeURIComponent(pr.repo)}/pullrequest/${pr.id}`, links: links.get(pr.id) })
+        }
+      }
+    }
+
+    async function loadLinks(base) {
+      const get = async (path) => {
+        const response = await fetch(`${location.origin}${base}/_apis/${path}&api-version=7.0`, { credentials: "include" })
+        if (!response.ok) throw new Error(`${response.status} from ${path}`)
+        return (await response.json()).value
+      }
+      const now = Date.now()
+      const old = linkCache[base]
+      const active = await get("git/pullrequests?searchCriteria.status=active&$top=1000")
+      const prs = active.map((pr) => ({
+        id: pr.pullRequestId,
+        repo: pr.repository.name,
+        branch: pr.sourceRefName.replace(/^refs\/heads\//, ""),
+        draft: !!pr.isDraft,
+      }))
+      const items = {}
+      const queue = active.filter(({ pullRequestId: id }) => {
+        const known = old?.items[id]
+        if (known) items[id] = known
+        return !known || now - known.at > ITEMS_TTL_MS
+      })
+      await Promise.all(Array.from({ length: 6 }, async () => {
+        for (let pr; (pr = queue.shift());) {
+          try {
+            const found = await get(`git/repositories/${pr.repository.id}/pullRequests/${pr.pullRequestId}/workitems?$top=100`)
+            items[pr.pullRequestId] = { at: now, ids: found.map((item) => Number(item.id)) }
+          } catch {
+            /* it can still link by branch */
+          }
+        }
+      }))
+      // Only the type of an item on several PRs matters.
+      const types = { ...old?.types }
+      const uses = Object.values(items).flatMap(({ ids }) => ids)
+      const unknown = [...new Set(uses.filter((id, i) => uses.indexOf(id) !== i && !types[id]))].slice(0, 200)
+      if (unknown.length) {
+        for (const item of await get(`wit/workitems?ids=${unknown.join(",")}&fields=System.WorkItemType&errorPolicy=omit`)) {
+          if (item) types[item.id] = item.fields["System.WorkItemType"]
+        }
+      }
+      linkCache[base] = { at: now, prs, items, types }
+      try {
+        localStorage.setItem(LINKS_KEY, JSON.stringify(linkCache))
+      } catch {
+        /* storage full: it loads again next time */
+      }
+    }
+
+    // Loads each listed project's links when they're missing or old, then redraws.
+    // What's cached shows meanwhile.
+    function refreshLinks() {
+      if (!linkCache) {
+        try {
+          linkCache = JSON.parse(localStorage.getItem(LINKS_KEY)) || {}
+          relink()
+        } catch {
+          linkCache = {}
+        }
+      }
+      if (document.hidden) return
+      const bases = new Set()
+      document.querySelectorAll('.repos-pr-list a[role="row"]').forEach((row) => {
+        const base = /^(\/.*)\/_git\/[^/]+\/pullrequest\//.exec(row.getAttribute("href"))?.[1]
+        if (base) bases.add(base)
+      })
+      for (const base of bases) {
+        if (Date.now() - Math.max(linkCache[base]?.at || 0, linkTries.get(base) || 0) < LIST_TTL_MS) continue
+        linkTries.set(base, Date.now())
+        loadLinks(base).then(() => {
+          relink()
+          applyFilters()
+        }, (e) => console.warn("[ADO Toolbox] linked PRs:", e.message))
+      }
+    }
+
+    const rowPrId = (row) => Number(/\/pullrequest\/(\d+)/.exec(row.getAttribute("href"))?.[1])
+
+    // The visible rows' groups, as Map row → [lead row, ...the rows under it]. Only
+    // direct links group: two PRs each linked to a third by different work items
+    // both sit under it, but aren't linked to each other.
+    function linkedGroups(rows) {
+      const byId = new Map(rows.map((row) => [rowPrId(row), row]))
+      const groups = new Map()
+      for (const [id, row] of byId) {
+        const partners = (linked.get(id)?.links || []).map((l) => l.id).filter((other) => byId.has(other))
+        if (!partners.length || groups.has(row)) continue
+        const members = [id, ...partners].map((member) => linked.get(member).pr).sort(leadFirst)
+        if (members[0].id !== id) continue
+        const group = [row, ...members.slice(1).map((pr) => byId.get(pr.id)).filter((r) => !groups.has(r))]
+        if (group.length > 1) group.forEach((r) => groups.set(r, group))
+      }
+      return groups
+    }
+
+    // Names a row's linked PRs that aren't visible in its section (a hidden draft,
+    // a PR you don't review). Goes after ADO's status pills and the Claude chip.
+    function tagRow(row, visibleIds) {
+      const id = rowPrId(row)
+      const missing = (linked.get(id)?.links || [])
+        .filter((l) => visibleIds && !visibleIds.has(l.id))
+        .map((l) => ({ ...linked.get(l.id), why: l.why }))
+        .sort((x, y) => leadFirst(x.pr, y.pr))
+      const tag = row.querySelector(`.${LINKED_TAG}`)
+      if (!missing.length) return tag?.remove()
+      const [{ pr, url }] = missing
+      const text = `with ${pr.repo} !${pr.id}${pr.draft ? " (draft)" : ""}${missing.length > 1 ? ` +${missing.length - 1}` : ""}`
+      const line = row.querySelector(".bolt-table-two-line-cell-item")
+      if (!line || (tag?.textContent === text && tag.parentElement === line)) return
+      tag?.remove()
+      const fresh = document.createElement("button")
+      fresh.type = "button"
+      fresh.className = LINKED_TAG
+      fresh.textContent = text
+      fresh.dataset.url = url
+      fresh.title = missing.map((m) => `Linked with ${m.pr.repo} !${m.pr.id} by ${m.why}`).join("\n")
+      line.append(fresh)
+    }
+
+    // The row is a link: a click on its tag opens the linked PR instead.
+    function onTagEvent(event) {
+      const tag = event.target.closest?.(`.${LINKED_TAG}`)
+      if (!tag || (event.type === "keydown" && event.key !== "Enter" && event.key !== " ")) return
+      event.stopPropagation()
+      if (event.type === "mousedown") return
+      event.preventDefault()
+      if (event.type === "auxclick" && event.button !== 1) return
+      if (event.type === "auxclick" || event.metaKey || event.ctrlKey) window.open(tag.dataset.url, "_blank", "noopener")
+      else location.assign(tag.dataset.url)
+    }
+
+    // Reorders each section's rows per the Order options, or back to ADO's order
     // once they're off. Moves nothing when the order is already right, so the
-    // mutations it causes settle on the next pass.
+    // mutations it causes settle on the next pass. Linked PRs move as one, placed
+    // by whichever of them comes first.
     function orderRows(settings) {
-      const ordering = settings.byUpdate || settings.draftsLast
+      const ordering = ORDERS.some(({ key }) => settings[key])
+      if (settings.groupLinked) refreshLinks()
+      const hidden = FILTERS.filter(({ key }) => settings[key]).map(({ selector }) => selector).join(",")
       document.querySelectorAll(".repos-pr-list tbody").forEach((tbody) => {
         if (!ordering && !tbody.hasAttribute(ORDERED_ATTR)) return
         const rows = [...tbody.querySelectorAll(':scope > a[role="row"]')]
-        const draft = (row) => (row.querySelector(DRAFT_PILL) ? 1 : 0)
-        const wanted = rows.slice().sort((a, b) =>
-          (settings.draftsLast ? draft(a) - draft(b) : 0)
-          || (settings.byUpdate ? updatedAt(b) - updatedAt(a) : 0)
-          || Number(a.dataset.rowIndex) - Number(b.dataset.rowIndex))
+        const visible = settings.groupLinked ? rows.filter((row) => !hidden || !row.querySelector(hidden)) : []
+        const groups = linkedGroups(visible)
+        const visibleIds = settings.groupLinked && new Set(visible.map(rowPrId))
+        const place = new Map(rows.map((row) => {
+          const group = groups.get(row) || [row]
+          return [row, {
+            draft: Math.min(...group.map((r) => (r.querySelector(DRAFT_PILL) ? 1 : 0))),
+            updated: Math.max(...group.map(updatedAt)),
+            index: Math.min(...group.map((r) => Number(r.dataset.rowIndex))),
+            within: group.indexOf(row),
+          }]
+        }))
+        const wanted = rows.slice().sort((rowA, rowB) => {
+          const [a, b] = [place.get(rowA), place.get(rowB)]
+          return (settings.draftsLast ? a.draft - b.draft : 0)
+            || (settings.byUpdate ? b.updated - a.updated : 0)
+            || a.index - b.index
+            || a.within - b.within
+        })
         if (wanted.some((row, i) => row !== rows[i])) {
           const end = rows[rows.length - 1].nextSibling
           wanted.forEach((row) => tbody.insertBefore(row, end))
         }
+        rows.forEach((row) => {
+          const group = groups.get(row)
+          const role = !group ? null : row === group[0] ? "lead" : row === group[group.length - 1] ? "last" : "child"
+          if (row.getAttribute(LINKED_ATTR) !== role) role ? row.setAttribute(LINKED_ATTR, role) : row.removeAttribute(LINKED_ATTR)
+          tagRow(row, visibleIds)
+        })
         tbody.toggleAttribute(ORDERED_ATTR, ordering)
       })
     }
@@ -1651,8 +1923,8 @@
           `).join("")}
           <div class="ado-pr-filter-section">
             <div class="ado-pr-filter-section-title">Order</div>
-            ${ORDERS.map(({ key, label }) => `
-              <label class="ado-pr-filter-option" role="menuitemcheckbox">
+            ${ORDERS.map(({ key, label, title }) => `
+              <label class="ado-pr-filter-option" role="menuitemcheckbox" title="${title || ""}">
                 <input type="checkbox" data-filter-key="${key}" ${settings[key] ? "checked" : ""} />
                 <span>${label}</span>
               </label>
@@ -1734,6 +2006,7 @@
       init() {
         injectStyle(STYLES)
         document.addEventListener("visibilitychange", reloadOnReturn)
+        for (const type of ["click", "auxclick", "mousedown", "keydown"]) document.addEventListener(type, onTagEvent, true)
       },
       process: scheduleProcess,
     }

@@ -13,7 +13,8 @@ failure in one can't break the others:
 3. **PR Hotkeys** — keyboard shortcuts for the comment views and copying the
    source branch (Windows + macOS bindings).
 4. **PR Dashboard Filters** — hide drafts, auto-complete PRs, and PRs with
-   conflicts from My pull requests.
+   conflicts from My pull requests, and group a change's backend PR under its
+   frontend PR.
 5. **Open PR in VS Code** — button beside the source branch (or Alt+click the
    branch name) that opens the PR in the AzDO Pull Requests (Multi-Project) VS
    Code extension.
